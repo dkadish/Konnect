@@ -2020,6 +2020,7 @@ pub(crate) struct SchematicOwnership {
     pub project_file: std::path::PathBuf,
     /// The first of `roots` that is the schematic or places it.
     pub root_schematic: std::path::PathBuf,
+    pub root_uuid: String,
     /// Every root sheet of the project, the one named after it first.
     pub roots: Vec<std::path::PathBuf>,
     /// The schematic's hierarchy paths under all of `roots`.
@@ -2183,7 +2184,7 @@ pub(crate) fn resolve_schematic_ownership(
         candidates.extend(roots.iter().cloned());
 
         let mut reaching = None;
-        let mut instance_paths = Vec::new();
+        let mut instance_paths: Vec<String> = Vec::new();
         for root_schematic in &roots {
             let root_uuid = konnect_schematic_editor::Schematic::load(root_schematic)
                 .ok()
@@ -2192,30 +2193,25 @@ pub(crate) fn resolve_schematic_ownership(
                 complete = false;
                 continue;
             };
-            let before = instance_paths.len();
-            if same_schematic_document(root_schematic, target) {
-                instance_paths.push(format!("/{root_uuid}"));
+            let found = if same_schematic_document(root_schematic, target) {
+                vec![format!("/{root_uuid}")]
             } else {
-                complete &= collect_sheet_instance_paths(
-                    root_schematic,
-                    target,
-                    &mut Vec::new(),
-                    &mut std::collections::HashSet::new(),
-                    0,
-                    &root_uuid,
-                    &mut instance_paths,
-                );
+                let found = sheet_file_instance_paths(root_schematic, &root_uuid, target);
+                complete &= found.is_some();
+                found.unwrap_or_default()
+            };
+            if !found.is_empty() && reaching.is_none() {
+                reaching = Some((root_schematic.clone(), root_uuid));
             }
-            if instance_paths.len() > before && reaching.is_none() {
-                reaching = Some(root_schematic.clone());
-            }
+            instance_paths.extend(found);
         }
         instance_paths.sort();
         instance_paths.dedup();
-        if let Some(root_schematic) = reaching {
+        if let Some((root_schematic, root_uuid)) = reaching {
             owners.push(SchematicOwnership {
                 project_file,
                 root_schematic,
+                root_uuid,
                 roots,
                 instance_paths,
             });
@@ -2285,7 +2281,30 @@ fn collect_sheet_instance_paths(
     complete
 }
 
-fn same_schematic_document(left: &std::path::Path, right: &std::path::Path) -> bool {
+/// Every hierarchy path at which the root `root_schematic` instantiates
+/// `target`, sorted. `None` when a sheet on the way cannot be read, so the
+/// set is not known to be complete.
+pub(crate) fn sheet_file_instance_paths(
+    root_schematic: &std::path::Path,
+    root_uuid: &str,
+    target: &std::path::Path,
+) -> Option<Vec<String>> {
+    let mut found = Vec::new();
+    let complete = collect_sheet_instance_paths(
+        root_schematic,
+        target,
+        &mut Vec::new(),
+        &mut std::collections::HashSet::new(),
+        0,
+        root_uuid,
+        &mut found,
+    );
+    found.sort();
+    found.dedup();
+    complete.then_some(found)
+}
+
+pub(crate) fn same_schematic_document(left: &std::path::Path, right: &std::path::Path) -> bool {
     canonical_schematic_path(left) == canonical_schematic_path(right)
 }
 
