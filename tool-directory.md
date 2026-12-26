@@ -357,7 +357,7 @@ and Windows servers do not.
 | `list_footprint_libraries` | List all registered footprint libraries (global and/or project). |
 | `create_symbol` | Create a new KiCAD schematic symbol and append it to a `.kicad_sym` library, with optional footprint, description, keywords, footprint filters and custom fields. |
 | `edit_symbol_pin` | Edit the name, number, electrical type, graphic style, position, angle, or length of one pin of an existing `.kicad_sym` symbol, found by symbol, pin number and, where needed, `unit` / `body_style`. Every byte outside that pin is preserved; a missing or ambiguous pin is refused. Run `update_symbols_from_library` to refresh placed copies. |
-| `delete_symbol` | Delete a symbol definition from a `.kicad_sym` library. |
+| `delete_symbol` | Delete a symbol definition from a `.kicad_sym` library. Refused while other symbols extend it. |
 | `set_symbol_properties` | Set the Footprint, Description, keywords, footprint filters or custom fields of an existing library symbol with a revision-checked write, reporting each field's previous and current value. Empty keywords or filters remove their property. |
 | `list_symbols_in_library` | List all symbol names defined in a `.kicad_sym` library file. |
 | `register_symbol_library` | Register a `.kicad_sym` library file in the KiCAD global or project symbol table. Reports `inserted`/`unchanged`/`updated`; set `replace_existing` to update a stale URI in place while preserving entry metadata. |

@@ -8,6 +8,7 @@ use crate::mcp::protocol::CallToolResult;
 use crate::tool;
 use crate::tools::footprint_metadata::quote_string;
 use crate::tools::{get_path, opt_u32, require_array, require_str, ToolContext, ToolDef};
+use anyhow::Context;
 use konnect_schematic_editor::types::fmt_f64;
 use konnect_sexp::parser::{parse_sexp, SexpNode};
 use konnect_sexp::writer::{
@@ -404,7 +405,8 @@ pub fn tools() -> Vec<ToolDef> {
         ),
         tool!(
             "delete_symbol",
-            "Delete a symbol definition from a .kicad_sym library file.",
+            "Delete a symbol definition from a .kicad_sym library file. Refused, naming them, while \
+             other symbols extend it.",
             json!({
                 "type": "object",
                 "properties": {
@@ -5398,6 +5400,42 @@ async fn handle_create_symbol(
     ))
 }
 
+/// The symbols that directly `(extends …)` `base`, in the library file `content`
+/// and, when it is part of a `.kicad_symdir` library, in the files beside it.
+fn symbols_extending(lib_path: &Path, content: &str, base: &str) -> anyhow::Result<Vec<String>> {
+    fn collect(content: &str, base: &str, derived: &mut Vec<String>) -> anyhow::Result<()> {
+        let root = parse_sexp(content)?;
+        for symbol in root.find_all("symbol") {
+            if symbol.find_str("extends") == Some(base) {
+                derived.extend(symbol.get(1).and_then(SexpNode::as_str).map(str::to_string));
+            }
+        }
+        Ok(())
+    }
+
+    let mut derived = Vec::new();
+    collect(content, base, &mut derived)
+        .with_context(|| format!("cannot parse {}", lib_path.display()))?;
+    let symdir = lib_path
+        .parent()
+        .filter(|dir| dir.extension().is_some_and(|ext| ext == "kicad_symdir"));
+    if let Some(symdir) = symdir {
+        for entry in std::fs::read_dir(symdir)? {
+            let path = entry?.path();
+            if path.extension().is_some_and(|ext| ext == "kicad_sym")
+                && path.file_name() != lib_path.file_name()
+            {
+                read_consistent(&path)
+                    .map_err(anyhow::Error::from)
+                    .and_then(|sibling| collect(&sibling, base, &mut derived))
+                    .with_context(|| format!("cannot check {}", path.display()))?;
+            }
+        }
+    }
+    derived.sort();
+    Ok(derived)
+}
+
 async fn handle_delete_symbol(
     args: &serde_json::Value,
     _ctx: &ToolContext,
@@ -5416,6 +5454,18 @@ async fn handle_delete_symbol(
         .into_iter()
         .find(|&(s, e)| super::lib_symbol_name(&content[s..e]) == Some(symbol_name))
         .ok_or_else(|| anyhow::anyhow!("Symbol '{}' not found in library", symbol_name))?;
+
+    let derived = symbols_extending(&lib_path, &content, symbol_name)?;
+    if !derived.is_empty() {
+        return Ok(invalid_library_argument(
+            "symbol_name",
+            format!(
+                "symbol '{symbol_name}' is extended by {}, which would lose their pins and \
+                 graphics; nothing was deleted. Delete those symbols first.",
+                derived.join(", ")
+            ),
+        ));
+    }
 
     let line_start = content[..start].rfind('\n').map_or(0, |i| i + 1);
     let block_start = if content[line_start..start].trim().is_empty() {
@@ -11532,6 +11582,60 @@ mod tests {
                 assert_eq!(std::fs::read_to_string(&lib).unwrap(), source);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn delete_symbol_refuses_a_symbol_that_others_extend() {
+        let base = "\t(symbol \"BASE\"\n\t\t(property \"Value\" \"BASE\")\n\t\t(symbol \"BASE_1_1\")\n\t)\n";
+        let derived = |name: &str, from: &str| {
+            format!("\t(symbol \"{name}\"\n\t\t(extends \"{from}\")\n\t\t(property \"Value\" \"{name}\")\n\t)\n")
+        };
+        let library =
+            |symbols: &str| format!("(kicad_symbol_lib\n\t(version 20251024)\n{symbols})\n");
+        async fn delete(lib: &Path, name: &str) -> (bool, String) {
+            let args = json!({"library_path": lib, "symbol_name": name});
+            let result = handle_delete_symbol(&args, &test_ctx()).await.unwrap();
+            (result.is_error, result_text(&result))
+        }
+
+        // One file holding everything.
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = tmp.path().join("Parts.kicad_sym");
+        let source = library(&format!(
+            "{base}{}{}{}",
+            derived("CHILD_A", "BASE"),
+            derived("CHILD_B", "BASE"),
+            derived("GRANDCHILD", "CHILD_A")
+        ));
+        std::fs::write(&lib, &source).unwrap();
+        let (is_error, text) = delete(&lib, "BASE").await;
+        assert!(is_error, "{text}");
+        let body: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(body["error"]["field"], "symbol_name", "{body}");
+        assert!(text.contains("CHILD_A, CHILD_B"), "{text}");
+        assert!(!text.contains("GRANDCHILD"), "{text}");
+        assert_eq!(std::fs::read_to_string(&lib).unwrap(), source);
+
+        // Derived symbols first, and then the base can go.
+        for name in ["GRANDCHILD", "CHILD_A", "CHILD_B", "BASE"] {
+            let (is_error, text) = delete(&lib, name).await;
+            assert!(!is_error, "{name}: {text}");
+        }
+        assert_eq!(std::fs::read_to_string(&lib).unwrap(), library(""));
+
+        // A `.kicad_symdir` library keeps one symbol per file.
+        let symdir = tmp.path().join("Parts.kicad_symdir");
+        std::fs::create_dir(&symdir).unwrap();
+        let lib = symdir.join("BASE.kicad_sym");
+        std::fs::write(&lib, library(base)).unwrap();
+        std::fs::write(
+            symdir.join("CHILD_A.kicad_sym"),
+            library(&derived("CHILD_A", "BASE")),
+        )
+        .unwrap();
+        let (is_error, text) = delete(&lib, "BASE").await;
+        assert!(is_error && text.contains("CHILD_A"), "{text}");
+        assert_eq!(std::fs::read_to_string(&lib).unwrap(), library(base));
     }
 
     #[tokio::test]
