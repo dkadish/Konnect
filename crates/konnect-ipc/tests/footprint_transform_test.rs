@@ -10,7 +10,8 @@
 use konnect_ipc::builders;
 use konnect_ipc::gen::kiapi;
 use konnect_ipc::types::{
-    IpcFootprint3DModel, IpcFootprint3DModelEdit, IpcFootprint3DModelEditOutcome, IpcVector3,
+    IpcFootprint3DModel, IpcFootprint3DModelEdit, IpcFootprint3DModelEditOutcome,
+    IpcFootprint3DModelPathEdit, IpcFootprint3DModelPathsOutcome, IpcVector3,
 };
 use konnect_ipc::KiCadIpcClient;
 use nng::options::Options;
@@ -692,6 +693,147 @@ fn out_of_range_model_index_is_refused_before_update() {
         .unwrap_err();
     assert!(format!("{error:#}").contains("out of range"));
     assert!(captured.lock().unwrap().is_none());
+}
+
+/// Three parts, each with an extra model whose every property is unusual.
+fn repath_board() -> Vec<kiapi::board::types::FootprintInstance> {
+    ["one", "two", "three"]
+        .iter()
+        .map(|kiid| {
+            let mut footprint = mk_footprint_r1();
+            footprint.id = Some(kiapi::common::types::Kiid {
+                value: kiid.to_string(),
+            });
+            let mut model = kiapi::board::types::Footprint3DModel::decode(
+                mk_model(&format!("old/{kiid}.step")).value.as_slice(),
+            )
+            .unwrap();
+            model.offset = Some(kiapi::common::types::Vector3D {
+                x_nm: 1.25,
+                y_nm: -2.0,
+                z_nm: 0.1,
+            });
+            model.rotation = model.offset;
+            model.scale = model.offset;
+            model.visible = false;
+            model.opacity = 0.4;
+            if *kiid != "one" {
+                footprint.reference_field = Some(mk_field("Reference", kiid, 100.0, 98.0));
+            }
+            footprint
+                .definition
+                .as_mut()
+                .unwrap()
+                .items
+                .push(builders::pack_any(
+                    &model,
+                    "kiapi.board.types.Footprint3DModel",
+                ));
+            footprint
+        })
+        .collect()
+}
+
+/// Repath every second model of the first two footprints.
+fn repath_edits(
+    client: &KiCadIpcClient,
+    document: &kiapi::common::types::DocumentSpecifier,
+) -> Vec<IpcFootprint3DModelPathEdit> {
+    client
+        .footprint_3d_model_snapshots_in(document.clone())
+        .unwrap()
+        .into_iter()
+        .take(2)
+        .map(|before| IpcFootprint3DModelPathEdit {
+            paths: vec![
+                before.models[0].filename.clone(),
+                format!("new/{}.step", before.kiid),
+            ],
+            before,
+        })
+        .collect()
+}
+
+#[test]
+fn many_model_paths_change_in_one_update_and_nothing_else_does() {
+    let (mock, captured) = spawn_footprints_mock(repath_board());
+    let client = KiCadIpcClient::new(&mock.url);
+    let document = model_document(&client);
+    let edits = repath_edits(&client, &document);
+
+    let outcome = client
+        .set_footprint_3d_model_paths_in(document.clone(), &edits)
+        .unwrap();
+
+    let IpcFootprint3DModelPathsOutcome::Applied { after } = outcome else {
+        panic!("expected a confirmed apply, got {outcome:?}");
+    };
+    assert_eq!(after.len(), 2);
+    for (edit, after) in edits.iter().zip(&after) {
+        assert_eq!(after.models[1].filename, format!("new/{}.step", after.kiid));
+        assert_eq!(after.models[0], edit.before.models[0]);
+        let restored = IpcFootprint3DModel {
+            filename: edit.before.models[1].filename.clone(),
+            ..after.models[1].clone()
+        };
+        assert_eq!(restored, edit.before.models[1]);
+    }
+    // One request, so one undo step, carrying the untouched rest of each part.
+    let update = captured.lock().unwrap().take().expect("UpdateItems sent");
+    assert_eq!(update.items.len(), 2);
+    let sent = kiapi::board::types::FootprintInstance::decode(update.items[0].value.as_slice());
+    let original = &repath_board()[0];
+    let without_models = |footprint: &kiapi::board::types::FootprintInstance| {
+        let mut footprint = footprint.clone();
+        let items = &mut footprint.definition.as_mut().unwrap().items;
+        items.retain(|item| !item.type_url.ends_with("Footprint3DModel"));
+        footprint
+    };
+    assert_eq!(without_models(&sent.unwrap()), without_models(original));
+}
+
+#[test]
+fn a_changed_footprint_stops_the_whole_repath_before_an_update() {
+    let (mock, captured) = spawn_footprints_mock(repath_board());
+    let client = KiCadIpcClient::new(&mock.url);
+    let document = model_document(&client);
+    let mut edits = repath_edits(&client, &document);
+    edits[1].before.models[0].opacity = 0.9;
+
+    let outcome = client
+        .set_footprint_3d_model_paths_in(document, &edits)
+        .unwrap();
+
+    assert_eq!(
+        outcome,
+        IpcFootprint3DModelPathsOutcome::Conflict {
+            footprints: vec!["two (two)".to_string()]
+        }
+    );
+    assert!(captured.lock().unwrap().is_none());
+}
+
+#[test]
+fn a_repath_kicad_rejects_or_ignores_is_never_reported_as_applied() {
+    let (mock, _) = spawn_footprints_mock_with_behavior(repath_board(), UpdateBehavior::Reject);
+    let client = KiCadIpcClient::new(&mock.url);
+    let document = model_document(&client);
+    let edits = repath_edits(&client, &document);
+    let error = client
+        .set_footprint_3d_model_paths_in(document, &edits)
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("every footprint is unchanged"));
+
+    let (mock, _) = spawn_footprints_mock_with_behavior(repath_board(), UpdateBehavior::Ignore);
+    let client = KiCadIpcClient::new(&mock.url);
+    let document = model_document(&client);
+    let outcome = client
+        .set_footprint_3d_model_paths_in(document, &edits)
+        .unwrap();
+    let IpcFootprint3DModelPathsOutcome::Uncertain { footprints, .. } = outcome else {
+        panic!("an ignored update is not a success: {outcome:?}");
+    };
+    assert_eq!(footprints.len(), 2);
 }
 
 /// Absolute on the platform running the test — a POSIX-rooted path is not

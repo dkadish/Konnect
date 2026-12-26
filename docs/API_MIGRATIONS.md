@@ -3,6 +3,20 @@
 Konnect's tool schemas are public API. This file records intentional argument
 removals and the supported replacement workflow.
 
+## Unreleased: `set_placed_footprint_models` changes many model paths at once (minor release)
+
+Mode `replace_paths` replaces a path prefix (`path_prefix`) or a list of exact
+paths (`path_replacements`) on every placed footprint, or on those named in
+`references`. The default `dry_run: true` lists each change and returns a
+`plan_revision`; applying needs `dry_run: false` and that value as
+`expected_plan_revision`. All changes go to KiCad in one update and one undo
+step, only the path of each model changes, and a board whose affected 3D models
+changed after the dry run is refused with `stale_target`.
+
+`reference` is no longer required by the schema, because the new mode does not
+take it. The other modes still refuse a call without it, now with
+`invalid_argument` from the handler. Their arguments and results are unchanged.
+
 ## Unreleased: omitted rectangular symbol pin coordinates are distributed (patch release)
 
 `create_symbol` no longer places every coordinate-less rectangular-unit pin at

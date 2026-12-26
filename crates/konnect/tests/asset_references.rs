@@ -686,6 +686,7 @@ fn backticked_tool_names_in_prose_exist_in_the_registry() {
         "tri_state",
         // Tool parameters are exempted from the schemas, not from this list —
         // see the doc comment. Only values and vocabulary belong here.
+        "replace_paths",
         "usb_c_5v_sink",
         // File extensions and other tooling vocabulary.
         "kicad_mod",

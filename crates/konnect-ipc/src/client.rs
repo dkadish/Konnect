@@ -3507,6 +3507,190 @@ impl KiCadIpcClient {
         }
     }
 
+    /// Every placed footprint with its KIID and 3D-model snapshot, from one read.
+    fn footprints_with_3d_models_in(
+        &self,
+        document: kiapi::common::types::DocumentSpecifier,
+    ) -> Result<
+        Vec<(
+            kiapi::board::types::FootprintInstance,
+            crate::types::IpcFootprint3DModelSnapshot,
+        )>,
+    > {
+        self.get_items_in(
+            document,
+            kiapi::common::types::KiCadObjectType::KotPcbFootprint,
+        )?
+        .iter()
+        .filter(|item| crate::builders::any_is(item, "kiapi.board.types.FootprintInstance"))
+        .map(|item| {
+            let footprint = kiapi::board::types::FootprintInstance::decode(item.value.as_slice())
+                .context("KiCad returned a footprint that does not decode")?;
+            let reference = footprint
+                .reference_field
+                .as_ref()
+                .and_then(|field| field.text.as_ref())
+                .and_then(|text| text.text.as_ref())
+                .map(|text| text.text.clone())
+                .unwrap_or_default();
+            let kiid = footprint
+                .id
+                .as_ref()
+                .map(|id| id.value.clone())
+                .filter(|value| !value.is_empty())
+                .with_context(|| format!("footprint '{reference}' has no KIID"))?;
+            let models = Self::footprint_3d_models(&footprint)
+                .with_context(|| format!("footprint '{reference}' ({kiid})"))?;
+            let snapshot = crate::types::IpcFootprint3DModelSnapshot {
+                reference,
+                kiid,
+                models,
+            };
+            Ok((footprint, snapshot))
+        })
+        .collect()
+    }
+
+    /// Read the ordered 3D-model lists of every placed footprint.
+    pub fn footprint_3d_model_snapshots_in(
+        &self,
+        document: kiapi::common::types::DocumentSpecifier,
+    ) -> Result<Vec<crate::types::IpcFootprint3DModelSnapshot>> {
+        Ok(self
+            .footprints_with_3d_models_in(document)?
+            .into_iter()
+            .map(|(_, snapshot)| snapshot)
+            .collect())
+    }
+
+    /// Change 3D-model file paths on several placed footprints with one
+    /// `UpdateItems` request in one KiCad undo transaction, then prove the
+    /// result through a fresh readback. Footprints are identified by KIID.
+    /// Nothing is sent when any of them differs from its `before`. This method
+    /// never saves the board.
+    pub fn set_footprint_3d_model_paths_in(
+        &self,
+        document: kiapi::common::types::DocumentSpecifier,
+        edits: &[crate::types::IpcFootprint3DModelPathEdit],
+    ) -> Result<crate::types::IpcFootprint3DModelPathsOutcome> {
+        use crate::types::IpcFootprint3DModelPathsOutcome::{Applied, Conflict, Uncertain};
+
+        let name = |snapshot: &crate::types::IpcFootprint3DModelSnapshot| {
+            format!("{} ({})", snapshot.reference, snapshot.kiid)
+        };
+        for edit in edits {
+            anyhow::ensure!(
+                edit.paths.len() == edit.before.models.len(),
+                "footprint {} has {} 3D models but {} paths were given",
+                name(&edit.before),
+                edit.before.models.len(),
+                edit.paths.len()
+            );
+        }
+        if edits.is_empty() {
+            return Ok(Applied { after: Vec::new() });
+        }
+
+        let mut held: std::collections::HashMap<_, _> = self
+            .footprints_with_3d_models_in(document.clone())?
+            .into_iter()
+            .map(|(footprint, snapshot)| (snapshot.kiid.clone(), (footprint, snapshot)))
+            .collect();
+        let mut updates = Vec::with_capacity(edits.len());
+        let mut changed_since = Vec::new();
+        for edit in edits {
+            let Some((mut footprint, _)) = held
+                .remove(&edit.before.kiid)
+                .filter(|(_, observed)| *observed == edit.before)
+            else {
+                changed_since.push(name(&edit.before));
+                continue;
+            };
+            let items = footprint
+                .definition
+                .iter_mut()
+                .flat_map(|definition| &mut definition.items)
+                .filter(|item| crate::builders::any_is(item, "kiapi.board.types.Footprint3DModel"));
+            // Only the path is touched, in the message KiCad itself sent.
+            for (item, path) in items.zip(&edit.paths) {
+                let mut model =
+                    kiapi::board::types::Footprint3DModel::decode(item.value.as_slice())?;
+                model.filename.clone_from(path);
+                *item = crate::builders::pack_any(&model, "kiapi.board.types.Footprint3DModel");
+            }
+            updates.push(crate::builders::pack_any(
+                &footprint,
+                "kiapi.board.types.FootprintInstance",
+            ));
+        }
+        if !changed_since.is_empty() {
+            return Ok(Conflict {
+                footprints: changed_since,
+            });
+        }
+
+        let mutation = self.run_commit("Change 3D model paths", |client| {
+            client.update_items_in(document.clone(), updates)
+        });
+        let readback = match self.footprint_3d_model_snapshots_in(document) {
+            Ok(readback) => readback,
+            Err(error) => {
+                return Ok(Uncertain {
+                    footprints: edits.iter().map(|edit| name(&edit.before)).collect(),
+                    reason: match mutation {
+                        Ok(()) => format!("the board could not be read back: {error:#}"),
+                        Err(rejected) => format!(
+                            "the update returned an error ({rejected:#}) and the board could not \
+                             be read back: {error:#}"
+                        ),
+                    },
+                })
+            }
+        };
+        let observed: std::collections::HashMap<_, _> = readback
+            .into_iter()
+            .map(|snapshot| (snapshot.kiid.clone(), snapshot))
+            .collect();
+        let models_of = |edit: &crate::types::IpcFootprint3DModelPathEdit| {
+            observed
+                .get(&edit.before.kiid)
+                .map(|snapshot| &snapshot.models)
+        };
+        let unconfirmed: Vec<String> = edits
+            .iter()
+            .filter(|edit| models_of(edit) != Some(&edit.expected_models()))
+            .map(|edit| name(&edit.before))
+            .collect();
+        if unconfirmed.is_empty() {
+            return Ok(Applied {
+                after: edits
+                    .iter()
+                    .filter_map(|edit| observed.get(&edit.before.kiid).cloned())
+                    .collect(),
+            });
+        }
+        let reason = match mutation {
+            Err(error)
+                if edits
+                    .iter()
+                    .all(|edit| models_of(edit) == Some(&edit.before.models)) =>
+            {
+                return Err(error).context(
+                    "KiCad rejected the 3D-model path change; fresh readback confirmed every \
+                     footprint is unchanged",
+                );
+            }
+            Err(error) => format!("the update returned an error: {error:#}"),
+            Ok(()) => "KiCad accepted the update".to_string(),
+        };
+        Ok(Uncertain {
+            footprints: unconfirmed,
+            reason: format!(
+                "{reason}, and fresh readback did not show the requested paths on every footprint"
+            ),
+        })
+    }
+
     /// Flip a placed footprint to `target_layer` ("F.Cu" or "B.Cu") using
     /// KiCad 10.0.6's native `FlipItems` command, when the board is open live
     /// in KiCad.
