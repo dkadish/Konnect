@@ -137,7 +137,7 @@ impl SheetHierarchy {
 
 /// A project's root sheets: the one named after it, then any other KiCad 10
 /// lists under `schematic.top_level_sheets`.
-fn root_sheets(project_file: &Path) -> anyhow::Result<Vec<PathBuf>> {
+pub(super) fn root_sheets(project_file: &Path) -> anyhow::Result<Vec<PathBuf>> {
     let folder = project_file.parent().unwrap_or_else(|| Path::new("."));
     let mut roots = Vec::new();
     let main = resolve(&project_file.with_extension("kicad_sch"));
@@ -554,6 +554,36 @@ pub(crate) mod fixture {
 
     pub(crate) fn read(path: &Path) -> String {
         std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+    }
+
+    /// Root UUID of `other.kicad_sch`, as [`add_second_root`] writes it.
+    pub(crate) const OTHER_ROOT: &str = "0e0e0e0e-fd00-4536-b512-b225e546d529";
+
+    /// Give the project a second root, `other.kicad_sch`, listed the way
+    /// KiCad 10 lists one. It places `own.kicad_sch`, which nothing else does,
+    /// and `strip.kicad_sch` twice, which the first root also places.
+    pub(crate) fn add_second_root(folder: &Path) {
+        let root = read(&folder.join("demo.kicad_sch"))
+            .replace("d0dc0cde-fd00-4536-b512-b225e546d529", OTHER_ROOT)
+            .replace("\"sub/mid.kicad_sch\"", "\"own.kicad_sch\"")
+            .replace("(reference \"R1\")", "(reference \"R40\")");
+        std::fs::write(folder.join("other.kicad_sch"), root).unwrap();
+        let own = read(&folder.join("strip.kicad_sch"));
+        std::fs::write(folder.join("own.kicad_sch"), own).unwrap();
+        list_second_root(folder);
+    }
+
+    /// The project file entry alone.
+    pub(crate) fn list_second_root(folder: &Path) {
+        let project = folder.join("demo.kicad_pro");
+        let mut settings: serde_json::Value = serde_json::from_str(&read(&project)).unwrap();
+        settings["schematic"]["top_level_sheets"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "filename": "other.kicad_sch", "name": "other", "uuid": OTHER_ROOT
+            }));
+        std::fs::write(&project, serde_json::to_string_pretty(&settings).unwrap()).unwrap();
     }
 
     /// Every file and folder under `folder`, with each file's content.
