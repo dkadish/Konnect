@@ -144,7 +144,9 @@ pub fn tools() -> Vec<ToolDef> {
             "find_orphan_items",
             "Find dangling wire ends, floating labels, and unconnected pin endpoints. \
              Pins, sheet pins, junctions, and no-connect flags all count as connections, and \
-             so does another label at the same point when their net reaches a pin. \
+             so does another label at the same point: for a local label when its net has a pin \
+             on that sheet or passes through it to a child sheet, for a global or hierarchical \
+             label when its net has a pin anywhere. label_kind tells stacked labels apart. \
              Checks one file by default and lists the child sheets it did not check; set \
              schematic_scope to 'hierarchy' to check every reachable sheet.",
             json!({ "type": "object",
@@ -622,16 +624,17 @@ fn sheet_orphans(
     // symbol that connects to nothing is an unconnected pin, below, and
     // reporting it twice would be a second answer to one question.
     //
-    // KiCad also joins a label to a label at the same point, and calls the two
-    // dangling only when their net reaches no pin at all. A bus name needs
-    // nothing at its point: it joins its members by name.
+    // KiCad also joins a label to a label at the same point, and judges each of
+    // them by the pins its net reaches; see `label_reaches_a_pin`. A bus name
+    // needs nothing at its point: it joins its members by name.
     for (label, net) in sheet
         .labels
         .iter()
         .filter(|(label, _)| label.kind != LabelKind::PowerSymbol && !sheet.names_a_bus(label))
     {
         let (x, y) = (label.x, label.y);
-        let joined_to_a_label = index.labels_at(x, y) >= 2 && scoped.may_reach_a_pin(*net);
+        let joined_to_a_label =
+            index.labels_at(x, y) >= 2 && scoped.label_reaches_a_pin(sheet, label, *net);
         let attached = index.on_wire(x, y)
             || index.on_bus(x, y)
             || index.has_pin(x, y)
@@ -641,6 +644,7 @@ fn sheet_orphans(
             all.push(json!({
                 "type": "floating_label",
                 "net": label.net,
+                "label_kind": format!("{:?}", label.kind),
                 "x": label.x,
                 "y": label.y
             }));
@@ -798,6 +802,31 @@ impl ScopedCheck {
             diagnostics,
             child_sheets_not_checked: Vec::new(),
         }))
+    }
+
+    /// Whether a label that only another label touches is connected, by the rule
+    /// of KiCad 10.0.8's ERC. A global or hierarchical label needs a pin anywhere
+    /// on its net. A local label needs one on its own sheet, unless the net
+    /// passes through the sheet: in by a hierarchical label or a sheet pin, and
+    /// on by a sheet pin.
+    fn label_reaches_a_pin(&self, sheet: &DesignSheet, label: &Label, net: NetId) -> bool {
+        if !self.may_reach_a_pin(net) {
+            return false;
+        }
+        if label.kind != LabelKind::NetLabel {
+            return true;
+        }
+        let pin_on_sheet = sheet
+            .units
+            .iter()
+            .flat_map(|unit| &unit.pins)
+            .any(|pin| pin.net == net);
+        let sheet_pins = sheet.sheet_pins.iter().filter(|pin| pin.net == net).count();
+        let comes_from_above = sheet
+            .labels
+            .iter()
+            .any(|(held, of)| *of == net && held.kind == LabelKind::HierarchicalLabel);
+        pin_on_sheet || sheet_pins >= 2 || (sheet_pins == 1 && comes_from_above)
     }
 
     /// Whether the net reaches a pin, or may do so on a sheet that this scope
@@ -2799,5 +2828,50 @@ mod hierarchy_scope_tests {
             ["ALONE", "CK", "CK", "CS0", "CS0", "CS1", "CS1", "D3", "DEAD", "NOWHERE"],
             "{body}"
         );
+    }
+
+    /// KiCad's ERC on this project, by sheet, name and kind; the README lists it.
+    /// `RAIL` has two pins on another sheet, which is enough for its
+    /// hierarchical label and not for the local label on top of it.
+    #[tokio::test]
+    async fn a_stacked_local_label_needs_a_pin_on_its_own_sheet() {
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/stacked_labels");
+        let tmp = tempfile::tempdir().unwrap();
+        for sheet in ["stacked_labels", "Bare", "Load", "Middle", "Inner"] {
+            let file = format!("{sheet}.kicad_sch");
+            std::fs::copy(source.join(&file), tmp.path().join(&file)).unwrap();
+        }
+        let floating = |body: &serde_json::Value| {
+            let mut found: Vec<String> = body["orphans"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|item| format!("{} {} {}", item["type"], item["net"], item["label_kind"]))
+                .map(|item| item.replace('"', ""))
+                .collect();
+            found.sort();
+            found
+        };
+        let expected = [
+            "floating_label DEAD NetLabel",
+            "floating_label DEAD NetLabel",
+            "floating_label MIXED NetLabel",
+            "floating_label RAIL NetLabel",
+        ];
+
+        let body = call(
+            &tmp,
+            "stacked_labels.kicad_sch",
+            "find_orphan_items",
+            Some("hierarchy"),
+        )
+        .await;
+        assert_eq!(floating(&body), expected, "{body}");
+
+        // The pins of a local label's own sheet are all there to see.
+        let bare = call(&tmp, "Bare.kicad_sch", "find_orphan_items", None).await;
+        assert_eq!(floating(&bare), expected, "{bare}");
+        let middle = call(&tmp, "Middle.kicad_sch", "find_orphan_items", None).await;
+        assert_eq!(middle["orphan_count"], 0, "{middle}");
     }
 }

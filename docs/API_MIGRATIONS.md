@@ -2284,7 +2284,10 @@ goes through a bus to a sheet that was not checked is not in `nets` or
 `bus_connected_nets`. A label that names a bus is no longer reported as a net
 without pins.
 
-**`find_orphan_items` no longer reports stacked labels.** A label at the same
-point as another label is connected to it, and is only `floating_label` when their
-net reaches no pin. A label that names a bus is not floating either: it joins its
+**`find_orphan_items` judges stacked labels as KiCad's ERC does.** A label at the
+same point as another label is connected to it. A global or hierarchical label is
+then a `floating_label` only when its net reaches no pin. A local label is one when
+its net has no pin on the same sheet, unless the net passes through the sheet to a
+child sheet. Each `floating_label` adds `label_kind`, since the two labels share a
+point and often a name. A label that names a bus is not floating either: it joins its
 members by name.
