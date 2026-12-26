@@ -32,7 +32,8 @@ use super::sch_components::{
     plan_component_and_item_deletions, set_property_value, ComponentDeleteTargetError,
 };
 use super::sch_wiring::{
-    add_stub_label, add_stub_wire, resolve_pin_endpoint, resolve_placed_pin, route_between,
+    add_stub_label, add_stub_wire, points_json, resolve_pin_endpoint, resolve_placed_pin,
+    route_between,
 };
 
 // ─── Tool definitions ─────────────────────────────────────────────────────────
@@ -517,9 +518,10 @@ async fn handle_batch_connect_to_net(
             Some(sch) if stub_length > 0.0 => !has_wire(sch, (px, py), (lx, ly)),
             _ => false,
         };
+        let mut junctions_added = Vec::new();
         if needs_wire {
             if let Some(sch) = sch.as_mut() {
-                add_stub_wire(sch, &pin_points, (px, py), (lx, ly));
+                junctions_added = add_stub_wire(sch, &pin_points, (px, py), (lx, ly));
             }
         }
         if needs_label {
@@ -544,6 +546,7 @@ async fn handle_batch_connect_to_net(
             entry["label"] = json!({ "x": lx, "y": ly, "rotation": rotation });
             if needs_wire {
                 entry["wire"] = json!({ "x1": px, "y1": py, "x2": lx, "y2": ly });
+                entry["junctions_added"] = points_json(&junctions_added);
             }
         }
         if duplicate {

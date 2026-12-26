@@ -166,6 +166,36 @@ the real value when it rewrote the symbol, and refused every edit of a component
 with two of them. The field is now reported and edited under its own name, and
 keeps its private mark. Setting it with `fields` or `add_component_annotation`
 updates it instead of adding a second field with the same name.
+## Unreleased: junction tools skip points already dotted (patch release)
+
+`add_junction` and `batch_add_junction` used to stack a second junction on a
+point that already had one. They now leave such a point alone. `add_junction`
+then answers `added_junction: null` with the point in
+`junction_already_present`, and writes nothing. `batch_add_junction` counts only
+new dots in `added`, and lists every point in either `junctions_added` or
+`junctions_already_present`. A position without a numeric `x` or `y` is refused
+before anything is written; it used to become a junction at 0.
+
+`add_wire` and `batch_add_wire` list the dots they inserted in
+`junctions_added`. Their existing fields are unchanged.
+
+## Unreleased: wiring tools touch only what they were asked to (patch release)
+
+- Tools that draw a wire (`add_wire`, `batch_add_wire`, `connect_to_net`,
+  `batch_connect_to_net`, `connect_pins`, `batch_connect_pins`) add junctions
+  only on the wire they draw. They also used to dot every undotted T elsewhere
+  on the sheet, which could join two nets.
+- `connect_to_net` lists its new dots in `junctions_added`, and
+  `batch_connect_to_net` does so for each pin that got a wire.
+- `add_no_connect` leaves a point alone that already has a flag. It then answers
+  `added_no_connect: null` with the point in `no_connect_already_present`.
+  `batch_add_no_connect` lists such points in `no_connects_already_present`.
+- `rotate_schematic_label` used to turn the first match when several labels of a
+  net shared the point. It now refuses with `ambiguous_target` and their UUIDs;
+  pass the new optional `uuid` to choose one.
+- `batch_rotate_labels` accepts `uuid` too. It counted labels it could not rotate
+  as rotated; they are now listed in `errors`, and the call fails if none could
+  be rotated.
 
 ## Unreleased: omitted rectangular symbol pin coordinates are distributed (patch release)
 

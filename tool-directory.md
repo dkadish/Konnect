@@ -124,11 +124,11 @@ and Windows servers do not.
 | `split_wire_at_point` | Split a wire at a given point, creating two segments and a junction. |
 | `add_schematic_net_label` | Add a net label (`net_label`, `global_label`, or `hierarchical_label`). |
 | `delete_schematic_net_label` | Delete a net label by net name and position. |
-| `rotate_schematic_label` | Rotate a net label to a new angle and update its justify direction. |
+| `rotate_schematic_label` | Rotate a net label to a new angle and update its justify direction. When several labels of that net share the point, give `uuid`. |
 | `move_labels_by_offset` | Move all labels matching a net name by a given X/Y offset. |
-| `batch_rotate_labels` | Rotate multiple labels by net name in a single file read/write cycle. |
+| `batch_rotate_labels` | Rotate multiple labels by net name and position. Labels that could not be rotated are listed in `errors`. |
 | `add_power_symbol` | Add a power symbol (VCC, GND, etc.). Snaps to the 1.27mm grid like the other placers and reports the placed coordinates. Auto-numbers the internal `#PWR` reference to the lowest number free on the sheet. Preserves every saved hierarchy instance and reports committed-file readback; refuses stale instance metadata before writing. |
-| `add_no_connect` | Add a no-connect flag (X marker) to an unconnected pin endpoint. |
+| `add_no_connect` | Add a no-connect flag (X marker) to an unconnected pin endpoint. A point that already has one is left alone and reported. |
 | `delete_no_connect` | Remove a no-connect flag at a given position. |
 | `batch_delete_no_connect` | Delete multiple no-connect flags in a single file read/write cycle. |
 | `batch_add_no_connect` | Add multiple no-connect flags in one write. Marking one MCU's unused pins is routinely 15–20 flags. |
