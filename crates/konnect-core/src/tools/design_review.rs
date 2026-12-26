@@ -291,7 +291,7 @@ fn audit_sheet_decoupling(design: &DesignNets, facts: &NetFacts, sheet: usize) -
             continue;
         }
 
-        for DesignPin { pin, net } in &unit.pins {
+        for DesignPin { pin, net, .. } in &unit.pins {
             // By name: VCC, VDD, VBUS, 3V3 and the like.
             if !is_power_pin_name(&pin.name) {
                 continue;
@@ -459,7 +459,7 @@ fn absence(
     if design.sheets.len() > 1 && design.continues_through_bus(net) {
         (
             "info",
-            "; the net also goes to another sheet through a bus, which this audit does not follow",
+            "; the net also goes through a bus to a sheet that was not read",
         )
     } else if !design.complete {
         (
@@ -522,7 +522,7 @@ fn audit_sheet_connections(design: &DesignNets, facts: &NetFacts, sheet: usize) 
         }
 
         // Check for reset pins without pull-up
-        for DesignPin { pin, net } in pins {
+        for DesignPin { pin, net, .. } in pins {
             let name_upper = pin.name.to_uppercase();
             if !(name_upper.contains("RESET") || name_upper.contains("NRST") || name_upper == "RST")
                 || name_upper.contains("OUT")
@@ -957,11 +957,11 @@ impl AuditAggregate {
 }
 
 #[derive(Default)]
-struct SchematicHierarchyTraversal {
-    sheet_instances: usize,
-    schematic_files: Vec<PathBuf>,
-    auditable_instances: Vec<SchematicSheetInstance>,
-    diagnostics: Vec<Value>,
+pub(crate) struct SchematicHierarchyTraversal {
+    pub(crate) sheet_instances: usize,
+    pub(crate) schematic_files: Vec<PathBuf>,
+    pub(crate) auditable_instances: Vec<SchematicSheetInstance>,
+    pub(crate) diagnostics: Vec<Value>,
     seen_files: HashSet<PathBuf>,
 }
 
@@ -1027,7 +1027,7 @@ fn collect_hierarchy(
     }
 }
 
-fn inspect_hierarchy(root_path: &Path) -> anyhow::Result<SchematicHierarchyTraversal> {
+pub(crate) fn inspect_hierarchy(root_path: &Path) -> anyhow::Result<SchematicHierarchyTraversal> {
     let project_name = project_name_for(root_path);
     let mut hierarchy_visited = HashSet::new();
     let hierarchy =
@@ -1106,7 +1106,7 @@ fn inspect_board_coverage(path: &Path) -> anyhow::Result<BoardReviewCoverage> {
     })
 }
 
-fn requested_schematic_scope(args: &Value) -> Result<&'static str, CallToolResult> {
+pub(crate) fn requested_schematic_scope(args: &Value) -> Result<&'static str, CallToolResult> {
     match args.get("schematic_scope") {
         None | Some(Value::Null) => Ok("file"),
         Some(Value::String(scope)) if scope == "file" => Ok("file"),
@@ -1119,7 +1119,7 @@ fn requested_schematic_scope(args: &Value) -> Result<&'static str, CallToolResul
     }
 }
 
-fn decorate_file_audit_result(body: &mut Value, symbol_instances: usize) {
+pub(crate) fn decorate_file_audit_result(body: &mut Value, symbol_instances: usize) {
     body["schematic_scope"] = json!("file");
     body["status"] = json!("complete");
     body["coverage"] = json!({
@@ -3734,6 +3734,8 @@ mod net_resolution_tests {
 mod hierarchy_audit_tests {
     use super::*;
 
+    const ROOT: &str = "hierarchy_nets.kicad_sch";
+
     struct Project(tempfile::TempDir);
 
     impl Project {
@@ -3980,28 +3982,88 @@ mod hierarchy_audit_tests {
         }
     }
 
-    /// The pull-ups R1 and R2 are on the root, across a bus this audit does not
-    /// follow. It cannot say they are missing, and it cannot say they are not.
+    /// U3's data pins, renamed so that the audits have something to ask of
+    /// `D0` and `D1`, which reach the root through the bus `D[0..1]`.
+    fn with_pins_on_the_bus(first: &str, second: &str) -> Project {
+        Project::new().replace(
+            "digital.kicad_sch",
+            &[
+                ("(name \"SDA\"", "(name \"X0\""),
+                ("(name \"SCL\"", "(name \"X1\""),
+                ("(name \"GPIO0\"", &format!("(name \"{first}\"")),
+                ("(name \"GPIO1\"", &format!("(name \"{second}\"")),
+            ],
+        )
+    }
+
+    /// The pull-ups R1 and R2 are on the root, on the other side of the bus.
     #[tokio::test]
-    async fn a_net_that_leaves_through_a_bus_is_a_note() {
-        let body = Project::new()
+    async fn a_pull_up_behind_a_bus_is_found() {
+        let body = with_pins_on_the_bus("SDA", "SCL")
+            .audit(StandaloneSchematicAudit::Connections)
+            .await;
+        assert!(findings(&body).is_empty(), "{body}");
+
+        // And missed when it is really missing.
+        let body = with_pins_on_the_bus("SDA", "SCL")
+            .replace(ROOT, &[("\"R1\"", "\"X1\"")])
+            .audit(StandaloneSchematicAudit::Connections)
+            .await;
+        assert_eq!(
+            findings(&body),
+            [(
+                "warning",
+                "U3",
+                "I2C SDA pin on U3 (net: D0) has no pull-up resistor"
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_capacitor_behind_a_bus_is_counted() {
+        let body = with_pins_on_the_bus("VDDA", "GPIO1")
+            .replace(ROOT, &[("\"R1\"", "\"C9\""), ("\"10k\"", "\"100nF\"")])
+            .audit(StandaloneSchematicAudit::Decoupling)
+            .await;
+        assert!(
+            findings(&body).contains(&(
+                "warning",
+                "U3",
+                "Power pin 'VDDA' on U3 (net: D0) has no decoupling capacitor on its own sheet; \
+                 the net has 100nF (C9) on other sheets"
+            )),
+            "{body}"
+        );
+    }
+
+    /// The bus also goes to a sheet whose file is missing, where the pull-up may
+    /// be. The finding stays, as a note that says so.
+    #[tokio::test]
+    async fn a_net_that_leaves_through_a_bus_to_an_unread_sheet_is_a_note() {
+        let missing = r#"(sheet (at 76.2 40.64) (size 20.32 20.32)
+            (uuid "11111111-2222-4333-8444-555555555555")
+            (property "Sheetname" "Missing" (at 76.2 40 0))
+            (property "Sheetfile" "missing.kicad_sch" (at 76.2 62 0))
+            (pin "D[0..1]" bidirectional (at 76.2 45.72 180)
+                (uuid "11111111-2222-4333-8444-666666666666")))
+            (hierarchical_label "D[0..1]""#;
+        let body = with_pins_on_the_bus("SDA", "SCL")
+            .replace(ROOT, &[("\"R1\"", "\"X1\"")])
             .replace(
                 "digital.kicad_sch",
-                &[
-                    ("(name \"SDA\"", "(name \"X0\""),
-                    ("(name \"SCL\"", "(name \"X1\""),
-                    ("(name \"GPIO0\"", "(name \"SDA\""),
-                    ("(name \"GPIO1\"", "(name \"SCL\""),
-                ],
+                &[("(hierarchical_label \"D[0..1]\"", missing)],
             )
             .audit(StandaloneSchematicAudit::Connections)
             .await;
-        let found = findings(&body);
-        assert_eq!(found.len(), 2, "{body}");
-        for (severity, _, issue) in found {
-            assert_eq!(severity, "info");
-            assert!(issue.contains("through a bus"), "{issue}");
-        }
+        assert_eq!(
+            findings(&body),
+            [(
+                "info",
+                "U3",
+                "I2C SDA pin on U3 (net: D0) has no pull-up resistor; the net also goes \
+                 through a bus to a sheet that was not read"
+            )]
+        );
     }
 
     /// The review gives the same judgement as the audits in hierarchy scope,

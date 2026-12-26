@@ -73,6 +73,11 @@ unknown and `owner` is `null`; corroborate with
 
 Run these first — they are fast and catch the most critical issues.
 
+All three read one file by default. On a design with child sheets, pass
+`schematic_scope: "hierarchy"` with the root schematic. A result that lists
+child sheets as not checked, or whose `status` is `partial`, is not a pass for
+the whole design.
+
 ### Level 1: Structural Integrity
 
 ```
@@ -107,6 +112,10 @@ A one-pin net is a heuristic review candidate:
 - Incomplete wiring (forgot to connect the other end)
 - Orphan net labels (typo in name, so it does not match)
 - Leftover stubs from deleted components
+
+Buses are followed by the names of their members. Nets that go through a bus to a
+sheet that was not checked are listed separately: they are not findings, but the
+pins on that sheet were not counted.
 
 ---
 
