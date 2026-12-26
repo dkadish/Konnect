@@ -9288,6 +9288,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn delete_symbol_ignores_brackets_in_text_and_keeps_every_other_byte() {
+        const LIBRARY: &str =
+            include_str!("../../tests/fixtures/reference_prefix_kicad10/Device.kicad_sym");
+        let names = top_level_symbol_names(LIBRARY).unwrap();
+        assert!(!names.is_empty());
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = tmp.path().join("Parts.kicad_sym");
+        // Unbalanced on purpose: counting these would end the symbol early or
+        // run past it.
+        let doomed = "\t(symbol \"DOOMED\"\n\t\t(property \"Value\" \"a) b)) \\\" (\")\n\t\t(property \"Note\" \"((( :-(\")\n\t)\n";
+        for (source, doomed) in [
+            (LIBRARY.to_string(), doomed.to_string()),
+            (LIBRARY.replace('\n', "\r\n"), doomed.replace('\n', "\r\n")),
+        ] {
+            // Before the first symbol, and after the last.
+            for at in [
+                source.find("\t(symbol \"").unwrap(),
+                source.trim_end().rfind(')').unwrap(),
+            ] {
+                std::fs::write(&lib, format!("{}{doomed}{}", &source[..at], &source[at..]))
+                    .unwrap();
+                let args = json!({"library_path": lib.to_string_lossy(), "symbol_name": "DOOMED"});
+                let result = handle_delete_symbol(&args, &test_ctx()).await.unwrap();
+                assert!(!result.is_error, "{result:?}");
+                assert_eq!(std::fs::read_to_string(&lib).unwrap(), source);
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn glyph_falls_back_to_rectangle_on_incompatible_pins() {
         // A NAND glyph given 3 inputs can't be drawn as a 2-input gate; it falls
         // back to a rectangle and reports a warning instead of misrepresenting.
