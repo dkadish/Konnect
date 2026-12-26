@@ -189,6 +189,7 @@ pub fn tools() -> Vec<ToolDef> {
                     "nickname": { "type": "string", "description": "Library nickname" },
                     "scope": {
                         "type": "string",
+                        "enum": ["global", "project"],
                         "description": "Scope: 'global' or 'project'",
                         "default": "project"
                     },
@@ -209,9 +210,10 @@ pub fn tools() -> Vec<ToolDef> {
             json!({
                 "type": "object",
                 "properties": {
-                    "project": { "type": "string", "description": "Path to .kicad_pro to include project libraries (optional)" },
+                    "project": { "type": "string", "description": "Path to the .kicad_pro file, or to the project directory that holds it, to include project libraries (optional)" },
                     "scope": {
                         "type": "string",
+                        "enum": ["global", "project", "all"],
                         "description": "Scope: 'global', 'project', or 'all'",
                         "default": "all"
                     }
@@ -321,6 +323,7 @@ pub fn tools() -> Vec<ToolDef> {
                     "nickname": { "type": "string", "description": "Library nickname" },
                     "scope": {
                         "type": "string",
+                        "enum": ["global", "project"],
                         "description": "Scope: 'global' or 'project'",
                         "default": "project"
                     },
@@ -341,9 +344,10 @@ pub fn tools() -> Vec<ToolDef> {
             json!({
                 "type": "object",
                 "properties": {
-                    "project": { "type": "string", "description": "Path to .kicad_pro to include project libraries (optional)" },
+                    "project": { "type": "string", "description": "Path to the .kicad_pro file, or to the project directory that holds it, to include project libraries (optional)" },
                     "scope": {
                         "type": "string",
+                        "enum": ["global", "project", "all"],
                         "description": "Scope: 'global', 'project', or 'all'",
                         "default": "all"
                     }
@@ -386,7 +390,7 @@ pub fn tools() -> Vec<ToolDef> {
                 "type": "object",
                 "properties": {
                     "footprint_path": { "type": "string", "description": "Path to .kicad_mod file, OR 'Library:Footprint' identifier" },
-                    "project": { "type": "string", "description": "Path to a .kicad_pro used to resolve project libraries (optional)" },
+                    "project": { "type": "string", "description": "Path to the .kicad_pro file, or to the project directory that holds it, used to resolve project libraries (optional)" },
                     "include_pads": { "type": "boolean", "description": "Include typed pad geometry in footprint-local coordinates", "default": false },
                     "include_graphics": { "type": "boolean", "description": "Include supported top-level footprint graphics in the response", "default": false },
                     "graphics_layer": { "type": "string", "description": "Return graphics only from this canonical KiCad layer; implies include_graphics" }
@@ -1900,7 +1904,10 @@ async fn handle_register_footprint_library(
         Ok(v) => v,
         Err(e) => return Ok(e),
     };
-    let scope = args["scope"].as_str().unwrap_or("project");
+    let scope = match library_scope(args, "project", &["global", "project"]) {
+        Ok(scope) => scope,
+        Err(e) => return Ok(e),
+    };
     let replace_existing = match args.get("replace_existing") {
         None | Some(serde_json::Value::Null) => false,
         Some(value) => match value.as_bool() {
@@ -1956,7 +1963,10 @@ async fn handle_list_footprint_libraries(
     args: &serde_json::Value,
     _ctx: &ToolContext,
 ) -> anyhow::Result<CallToolResult> {
-    let scope = args["scope"].as_str().unwrap_or("all");
+    let scope = match library_scope(args, "all", &["global", "project", "all"]) {
+        Ok(scope) => scope,
+        Err(e) => return Ok(e),
+    };
     let mut all_libs = Vec::new();
 
     // A table that exists but cannot be read is reported rather than counted
@@ -1973,9 +1983,11 @@ async fn handle_list_footprint_libraries(
         all_libs.extend(libs);
     }
 
-    if (scope == "project" || scope == "all") && args["project"].is_string() {
-        let proj = PathBuf::from(args["project"].as_str().unwrap());
-        let table = proj.parent().unwrap_or(Path::new(".")).join("fp-lib-table");
+    if let (Some(project), "project" | "all") = (args["project"].as_str(), scope) {
+        let table = match project_table_dir(project) {
+            Ok(dir) => dir.join("fp-lib-table"),
+            Err(e) => return Ok(e),
+        };
         let mut libs = match read_lib_table_checked(&table) {
             Ok(libs) => libs,
             Err(msg) => return Ok(CallToolResult::error(msg)),
@@ -2139,6 +2151,24 @@ fn project_table_dir(project: &str) -> Result<PathBuf, CallToolResult> {
     )))
 }
 
+/// The `scope` argument, refusing a value outside `allowed`: read as another
+/// scope, a misspelling would select the wrong table.
+fn library_scope<'a>(
+    args: &'a serde_json::Value,
+    default: &'static str,
+    allowed: &[&str],
+) -> Result<&'a str, CallToolResult> {
+    match &args["scope"] {
+        serde_json::Value::Null => Ok(default),
+        scope => scope
+            .as_str()
+            .filter(|scope| allowed.contains(scope))
+            .ok_or_else(|| {
+                invalid_library_argument("scope", format!("must be one of: {}", allowed.join(", ")))
+            }),
+    }
+}
+
 fn lib_table_target(
     scope: &str,
     project: Option<&str>,
@@ -2173,7 +2203,10 @@ async fn handle_register_symbol_library(
         Ok(v) => v,
         Err(e) => return Ok(e),
     };
-    let scope = args["scope"].as_str().unwrap_or("project");
+    let scope = match library_scope(args, "project", &["global", "project"]) {
+        Ok(scope) => scope,
+        Err(e) => return Ok(e),
+    };
     let replace_existing = match args.get("replace_existing") {
         None | Some(serde_json::Value::Null) => false,
         Some(value) => match value.as_bool() {
@@ -2232,7 +2265,10 @@ async fn handle_list_symbol_libraries(
     args: &serde_json::Value,
     _ctx: &ToolContext,
 ) -> anyhow::Result<CallToolResult> {
-    let scope = args["scope"].as_str().unwrap_or("all");
+    let scope = match library_scope(args, "all", &["global", "project", "all"]) {
+        Ok(scope) => scope,
+        Err(e) => return Ok(e),
+    };
     let mut all_libs = Vec::new();
 
     // Same as the footprint listing: an unreadable table is an error, not a
@@ -2248,12 +2284,11 @@ async fn handle_list_symbol_libraries(
         all_libs.extend(libs);
     }
 
-    if (scope == "project" || scope == "all") && args["project"].is_string() {
-        let proj = PathBuf::from(args["project"].as_str().unwrap());
-        let table = proj
-            .parent()
-            .unwrap_or(Path::new("."))
-            .join("sym-lib-table");
+    if let (Some(project), "project" | "all") = (args["project"].as_str(), scope) {
+        let table = match project_table_dir(project) {
+            Ok(dir) => dir.join("sym-lib-table"),
+            Err(e) => return Ok(e),
+        };
         let mut libs = match read_lib_table_checked(&table) {
             Ok(libs) => libs,
             Err(msg) => return Ok(CallToolResult::error(msg)),
@@ -4854,10 +4889,10 @@ async fn handle_get_footprint_info(
 
     // Resolve "Library:Footprint" against the project's fp-lib-table as well
     // as the global one, when the caller says which project they mean.
-    let project_dir = args["project"]
-        .as_str()
-        .map(PathBuf::from)
-        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let project_dir = match args["project"].as_str().map(project_table_dir).transpose() {
+        Ok(dir) => dir,
+        Err(e) => return Ok(e),
+    };
     let path = match resolve_footprint_path(fp_path_str, project_dir.as_deref()) {
         Ok(p) => p,
         Err(msg) => return Ok(CallToolResult::error(msg)),
@@ -6087,6 +6122,110 @@ mod tests {
             .expect_err("a stale expected table must conflict");
         assert!(matches!(error, konnect_sexp::SexpError::Conflict { .. }));
         assert_eq!(std::fs::read_to_string(table).unwrap(), newer);
+    }
+
+    #[tokio::test]
+    async fn a_project_folder_and_its_kicad_pro_select_the_same_tables() {
+        let parent = tempfile::tempdir().unwrap();
+        let project = parent.path().join("board");
+        let pretty = project.join("MyParts.pretty");
+        std::fs::create_dir_all(&pretty).unwrap();
+        let pro = project.join("board.kicad_pro");
+        std::fs::write(&pro, "{}").unwrap();
+        std::fs::write(
+            pretty.join("PAD.kicad_mod"),
+            "(footprint \"PAD\"\n\t(layer \"F.Cu\")\n)\n",
+        )
+        .unwrap();
+        for (file, root) in [
+            ("sym-lib-table", "sym_lib_table"),
+            ("fp-lib-table", "fp_lib_table"),
+        ] {
+            // The decoy is what a folder used to select.
+            for (dir, nickname) in [(project.as_path(), "MyParts"), (parent.path(), "Decoy")] {
+                let table =
+                    kicad_style_table(root, &[(nickname, "KiCad", "${KIPRJMOD}/MyParts.pretty")]);
+                std::fs::write(dir.join(file), table).unwrap();
+            }
+        }
+
+        for selected in [&project, &pro] {
+            let args = json!({"project": selected, "scope": "project"});
+            for result in [
+                handle_list_symbol_libraries(&args, &test_ctx())
+                    .await
+                    .unwrap(),
+                handle_list_footprint_libraries(&args, &test_ctx())
+                    .await
+                    .unwrap(),
+            ] {
+                let body: serde_json::Value = serde_json::from_str(&result_text(&result)).unwrap();
+                assert_eq!(body["count"], 1, "{}: {body}", selected.display());
+                assert_eq!(body["libraries"][0]["nickname"], "MyParts");
+            }
+
+            let info = handle_get_footprint_info(
+                &json!({"footprint_path": "MyParts:PAD", "project": selected}),
+                &test_ctx(),
+            )
+            .await
+            .unwrap();
+            assert!(!info.is_error, "{}: {info:?}", selected.display());
+        }
+
+        // Neither a folder nor a project file: not an empty project.
+        let args = json!({"project": parent.path().join("missing"), "scope": "project"});
+        assert!(
+            handle_list_symbol_libraries(&args, &test_ctx())
+                .await
+                .unwrap()
+                .is_error
+        );
+        assert!(
+            handle_list_footprint_libraries(&args, &test_ctx())
+                .await
+                .unwrap()
+                .is_error
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unknown_scope_is_refused_and_writes_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        for scope in [json!("Global"), json!("user"), json!(1)] {
+            let args = json!({
+                "library_path": tmp.path().join("Parts"), "nickname": "Parts",
+                "project": tmp.path(), "scope": scope
+            });
+            for result in [
+                handle_register_symbol_library(&args, &test_ctx())
+                    .await
+                    .unwrap(),
+                handle_register_footprint_library(&args, &test_ctx())
+                    .await
+                    .unwrap(),
+                handle_list_symbol_libraries(&args, &test_ctx())
+                    .await
+                    .unwrap(),
+                handle_list_footprint_libraries(&args, &test_ctx())
+                    .await
+                    .unwrap(),
+            ] {
+                assert!(result.is_error, "{scope}: {result:?}");
+                let body: serde_json::Value = serde_json::from_str(&result_text(&result)).unwrap();
+                assert_eq!(body["error"]["field"], "scope", "{body}");
+            }
+        }
+        // `all` selects tables to list; it does not name one to write.
+        let args = json!({
+            "library_path": tmp.path().join("Parts"), "nickname": "Parts",
+            "project": tmp.path(), "scope": "all"
+        });
+        let result = handle_register_symbol_library(&args, &test_ctx())
+            .await
+            .unwrap();
+        assert!(result.is_error);
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
     }
 
     const DUPLICATE_PAD_FOOTPRINT: &str = r#"(footprint "DualSocket"
