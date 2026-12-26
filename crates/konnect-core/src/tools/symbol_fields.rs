@@ -460,10 +460,12 @@ fn prepare_edit(
             .unwrap_or(&properties[0])
             .block
             .1;
-        by_anchor.entry(anchor).or_default().push_str(&format!(
-            "\n{indent}{}",
-            hidden_property(name, value, &indent, unit)
-        ));
+        let mut text = format!("\n{indent}{}", hidden_property(name, value, &indent, unit));
+        if source.contains("\r\n") {
+            // Values hold no raw newline: `quote_string` escapes them.
+            text = text.replace('\n', "\r\n");
+        }
+        by_anchor.entry(anchor).or_default().push_str(&text);
     }
     let mut edits = deletions;
     edits.extend(replacements);
@@ -718,6 +720,28 @@ mod tests {
         );
 
         assert_eq!(std::fs::read_to_string(&path).unwrap(), EDITED);
+    }
+
+    #[tokio::test]
+    async fn new_fields_use_the_library_s_crlf_line_endings() {
+        let handler = handler().await;
+        let (_dir, path) = library_with(&FIXTURE.replace('\n', "\r\n"));
+
+        for arguments in [
+            bare_edit(&path),
+            json!({
+                "library_path": path, "symbol_name": "FIELDS_FULL",
+                "fields": {"MPN": "TPS7A0230PDBVR"}, "keywords": "", "fp_filters": []
+            }),
+        ] {
+            let body = call(&handler, "set_symbol_properties", arguments).await;
+            assert_ne!(body["is_error"], true, "{body}");
+        }
+
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            EDITED.replace('\n', "\r\n")
+        );
     }
 
     /// A new custom field lands where a removed `ki_keywords` began.
