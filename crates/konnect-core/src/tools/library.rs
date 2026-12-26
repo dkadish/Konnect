@@ -6,7 +6,7 @@
 use crate::mcp::error::ToolErrorKind;
 use crate::mcp::protocol::CallToolResult;
 use crate::tool;
-use crate::tools::{get_path, require_array, require_str, ToolContext, ToolDef};
+use crate::tools::{get_path, opt_u32, require_array, require_str, ToolContext, ToolDef};
 use konnect_schematic_editor::types::fmt_f64;
 use konnect_sexp::parser::{parse_sexp, SexpNode};
 use konnect_sexp::writer::{
@@ -282,6 +282,53 @@ pub fn tools() -> Vec<ToolDef> {
                 "required": ["library_path", "name", "reference_prefix"]
             }),
             |args, ctx| async move { handle_create_symbol(args, ctx).await }
+        ),
+        tool!(
+            "edit_symbol_pin",
+            "Edit the name, number, electrical type, graphic style, position, angle, or length \
+             of one pin of an existing symbol in a .kicad_sym library file. Everything else in \
+             the file is left byte-for-byte as it was. Symbols already placed in a schematic keep \
+             their own copy: run update_symbols_from_library afterwards.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "library_path": { "type": "string", "description": "Path to .kicad_sym library file" },
+                    "symbol_name": { "type": "string", "description": "Name of the symbol that owns the pin. A derived symbol has no pins of its own; edit the symbol it extends." },
+                    "pin_number": { "type": "string", "description": "Current number of the pin to edit" },
+                    "unit": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Unit that owns the pin (1 = unit A; 0 = common to all units). Needed only when the pin number occurs in more than one unit."
+                    },
+                    "body_style": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Body style that owns the pin (1 = standard, 2 = alternate/De Morgan; 0 = common to all). Needed only when the symbol draws the pin in more than one body style; each drawing is a separate pin."
+                    },
+                    "new_number": { "type": "string", "description": "New pin number (optional)" },
+                    "name": { "type": "string", "description": "New pin name (optional)" },
+                    "type": {
+                        "type": "string",
+                        "enum": ALLOWED_PIN_ELECTRICAL_TYPES,
+                        "description": "New electrical type (optional). Note: NC pins are 'no_connect' (not 'not_connected')."
+                    },
+                    "style": {
+                        "type": "string",
+                        "enum": PIN_GRAPHIC_STYLES,
+                        "description": "New graphic style (optional)"
+                    },
+                    "x": { "type": "number", "description": "New X position of the pin's connection point in symbol-local mm (optional). Written exactly as given." },
+                    "y": { "type": "number", "description": "New Y position of the pin's connection point in symbol-local mm, up is positive (optional). Written exactly as given." },
+                    "angle": {
+                        "type": "number",
+                        "enum": [0, 90, 180, 270],
+                        "description": "New direction in degrees from the connection point to the body: 0 = right, 90 = up, 180 = left, 270 = down (optional)"
+                    },
+                    "length": { "type": "number", "minimum": 0, "description": "New pin length in mm (optional)" }
+                },
+                "required": ["library_path", "symbol_name", "pin_number"]
+            }),
+            |args, ctx| async move { handle_edit_symbol_pin(args, ctx).await }
         ),
         tool!(
             "delete_symbol",
@@ -2754,6 +2801,20 @@ const ALLOWED_PIN_ELECTRICAL_TYPES: [&str; 12] = [
     "no_connect",
 ];
 
+/// KiCad's pin graphic styles — the second token of a `(pin TYPE STYLE …)`
+/// S-expression.
+const PIN_GRAPHIC_STYLES: [&str; 9] = [
+    "line",
+    "inverted",
+    "clock",
+    "inverted_clock",
+    "input_low",
+    "clock_low",
+    "output_low",
+    "edge_clock_high",
+    "non_logic",
+];
+
 /// Error when any pin's electrical type is not one of KiCAD's 12 valid values
 /// (#55) — eeschema refuses to load a library with a bad type, so nothing must
 /// be written in that case. Shared by the rectangle and glyph paths.
@@ -4596,6 +4657,445 @@ async fn handle_delete_symbol(
         }))
         .unwrap(),
     ))
+}
+
+/// The changes `edit_symbol_pin` was asked to make to one pin.
+#[derive(Default)]
+struct SymbolPinEdit<'a> {
+    number: Option<&'a str>,
+    name: Option<&'a str>,
+    electrical_type: Option<&'a str>,
+    style: Option<&'a str>,
+    x: Option<f64>,
+    y: Option<f64>,
+    angle: Option<f64>,
+    length: Option<f64>,
+}
+
+impl<'a> SymbolPinEdit<'a> {
+    fn from_args(args: &'a serde_json::Value) -> Result<Self, CallToolResult> {
+        let text = |key: &str| match args.get(key) {
+            None | Some(serde_json::Value::Null) => Ok(None),
+            Some(value) => value
+                .as_str()
+                .map(Some)
+                .ok_or_else(|| invalid_library_argument(key, "must be a string when supplied")),
+        };
+        let number = |key: &str| match args.get(key) {
+            None | Some(serde_json::Value::Null) => Ok(None),
+            Some(value) => value
+                .as_f64()
+                .map(Some)
+                .ok_or_else(|| invalid_library_argument(key, "must be a number when supplied")),
+        };
+        let one_of = |key: &str, allowed: &[&str]| match text(key)? {
+            Some(value) if !allowed.contains(&value) => Err(invalid_library_argument(
+                key,
+                format!("'{value}' is not one of: {}", allowed.join(", ")),
+            )),
+            value => Ok(value),
+        };
+
+        let edit = Self {
+            number: text("new_number")?,
+            name: text("name")?,
+            electrical_type: one_of("type", &ALLOWED_PIN_ELECTRICAL_TYPES)?,
+            style: one_of("style", &PIN_GRAPHIC_STYLES)?,
+            x: number("x")?,
+            y: number("y")?,
+            angle: number("angle")?,
+            length: number("length")?,
+        };
+
+        // KiCad replaces spaces in pin names and numbers with underscores when
+        // it loads them, so the pin would not be called what was asked for.
+        let has_unstorable = |value: &str| value.contains(|c: char| c.is_whitespace());
+        if edit
+            .number
+            .is_some_and(|n| n.is_empty() || has_unstorable(n))
+        {
+            return Err(invalid_library_argument(
+                "new_number",
+                "must be non-empty and contain no whitespace",
+            ));
+        }
+        if edit.name.is_some_and(has_unstorable) {
+            return Err(invalid_library_argument(
+                "name",
+                "must contain no whitespace; KiCad stores spaces in pin names as underscores",
+            ));
+        }
+        if edit
+            .angle
+            .is_some_and(|a| ![0.0, 90.0, 180.0, 270.0].contains(&a))
+        {
+            return Err(invalid_library_argument(
+                "angle",
+                "must be 0, 90, 180, or 270",
+            ));
+        }
+        if edit.length.is_some_and(|length| length < 0.0) {
+            return Err(invalid_library_argument("length", "must not be negative"));
+        }
+        if edit.is_empty() {
+            return Err(invalid_library_argument(
+                "new_number",
+                "nothing to change: supply at least one of new_number, name, type, style, x, y, \
+                 angle, or length",
+            ));
+        }
+        Ok(edit)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.number.is_none()
+            && self.name.is_none()
+            && self.electrical_type.is_none()
+            && self.style.is_none()
+            && self.x.is_none()
+            && self.y.is_none()
+            && self.angle.is_none()
+            && self.length.is_none()
+    }
+
+    /// Rewrite only the requested values inside `pin_block`, leaving its
+    /// layout, text effects, alternates and visibility alone.
+    fn apply(&self, pin_block: &str) -> Result<String, String> {
+        let children = find_direct_child_blocks(pin_block, "pin");
+        let mut edits = Vec::new();
+        let mut replace = |tag: Option<&str>, index: usize, value: String| {
+            let (offset, block) = match tag {
+                None => (0, pin_block),
+                Some(tag) => children
+                    .iter()
+                    .map(|&(start, end)| (start, &pin_block[start..end]))
+                    .find(|(_, block)| parse_sexp(block).is_ok_and(|n| n.head() == Some(tag)))
+                    .ok_or_else(|| format!("pin has no ({tag} …)"))?,
+            };
+            let (start, end) = sexp_token_range(block, index)
+                .ok_or_else(|| format!("pin's ({} …) is incomplete", tag.unwrap_or("pin")))?;
+            edits.push(SexpEdit::replace(offset + start, offset + end, value));
+            Ok::<(), String>(())
+        };
+
+        if let Some(electrical_type) = self.electrical_type {
+            replace(None, 1, electrical_type.to_string())?;
+        }
+        if let Some(style) = self.style {
+            replace(None, 2, style.to_string())?;
+        }
+        for (index, value) in [(1, self.x), (2, self.y), (3, self.angle)] {
+            if let Some(value) = value {
+                replace(Some("at"), index, fmt_f64(value))?;
+            }
+        }
+        if let Some(length) = self.length {
+            replace(Some("length"), 1, fmt_f64(length))?;
+        }
+        for (tag, value) in [("name", self.name), ("number", self.number)] {
+            if let Some(value) = value {
+                replace(
+                    Some(tag),
+                    1,
+                    format!("\"{}\"", escape_library_string(value)),
+                )?;
+            }
+        }
+        Ok(apply_edits(pin_block.to_string(), edits))
+    }
+}
+
+/// Byte range of the `index`-th token of `(head token token …)`, counting the
+/// head as 0. Only the plain tokens before the first nested list are reachable.
+fn sexp_token_range(block: &str, index: usize) -> Option<(usize, usize)> {
+    let mut end = block.find('(')? + 1;
+    let mut range = None;
+    for _ in 0..=index {
+        let token = skip_pad_header_token(block, end)?;
+        if block[token.0..].starts_with('(') {
+            return None;
+        }
+        end = token.1;
+        range = Some(token);
+    }
+    range
+}
+
+/// One pin drawn by a library symbol: its byte range in the library file, and
+/// the unit and body style of the sub-symbol that owns it.
+struct SymbolPin {
+    start: usize,
+    end: usize,
+    unit: u32,
+    body_style: u32,
+    node: SexpNode,
+}
+
+impl SymbolPin {
+    fn number(&self) -> &str {
+        self.node.find_str("number").unwrap_or_default()
+    }
+
+    fn describe(&self) -> String {
+        let at = |index| self.node.find("at").and_then(|at| at.get_f64(index));
+        format!(
+            "unit {}, body_style {}, name '{}', at ({}, {})",
+            self.unit,
+            self.body_style,
+            self.node.find_str("name").unwrap_or_default(),
+            fmt_f64(at(1).unwrap_or_default()),
+            fmt_f64(at(2).unwrap_or_default()),
+        )
+    }
+
+    /// Whether both pins can appear in the same drawing of the symbol; unit or
+    /// body style 0 is common to all.
+    fn is_drawn_with(&self, other: &Self) -> bool {
+        let overlaps = |a: u32, b: u32| a == b || a == 0 || b == 0;
+        overlaps(self.unit, other.unit) && overlaps(self.body_style, other.body_style)
+    }
+}
+
+/// Every pin of the library symbol at `content[start..end]`.
+///
+/// KiCad names each sub-symbol `NAME_<unit>_<body style>`. A pin placed
+/// directly in the symbol belongs to unit 1, body style 1, as KiCad reads it.
+fn library_symbol_pins(content: &str, start: usize, end: usize) -> Result<Vec<SymbolPin>, String> {
+    let children = |start: usize, end: usize, tag: &str| {
+        find_direct_child_blocks(&content[start..end], tag)
+            .into_iter()
+            .map(|(s, e)| {
+                let (s, e) = (start + s, start + e);
+                parse_sexp(&content[s..e])
+                    .map(|node| (s, e, node))
+                    .map_err(|error| format!("symbol is malformed: {error}"))
+            })
+            .collect::<Result<Vec<_>, _>>()
+    };
+
+    let mut pins = Vec::new();
+    for (start, end, node) in children(start, end, "symbol")? {
+        match node.head() {
+            Some("pin") => pins.push(SymbolPin {
+                start,
+                end,
+                unit: 1,
+                body_style: 1,
+                node,
+            }),
+            Some("symbol") => {
+                let name = node.get(1).and_then(SexpNode::as_str).unwrap_or_default();
+                let mut suffix = name.rsplitn(3, '_');
+                let body_style = suffix.next().and_then(|s| s.parse().ok());
+                let unit = suffix.next().and_then(|s| s.parse().ok());
+                let (Some(unit), Some(body_style)) = (unit, body_style) else {
+                    return Err(format!(
+                        "sub-symbol '{name}' does not end in _<unit>_<body style>"
+                    ));
+                };
+                for (start, end, node) in children(start, end, "symbol")? {
+                    if node.head() == Some("pin") {
+                        pins.push(SymbolPin {
+                            start,
+                            end,
+                            unit,
+                            body_style,
+                            node,
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(pins)
+}
+
+fn symbol_pin_json(pin: &SexpNode) -> serde_json::Value {
+    let at = |index| pin.find("at").and_then(|at| at.get_f64(index));
+    json!({
+        "number": pin.find_str("number"),
+        "name": pin.find_str("name"),
+        "type": pin.get(1).and_then(SexpNode::as_str),
+        "style": pin.get(2).and_then(SexpNode::as_str),
+        "x": at(1),
+        "y": at(2),
+        "angle": at(3),
+        "length": pin.find_f64("length")
+    })
+}
+
+pub(crate) async fn handle_edit_symbol_pin(
+    args: &serde_json::Value,
+    _ctx: &ToolContext,
+) -> anyhow::Result<CallToolResult> {
+    let lib_path = get_path(args, "library_path")?;
+    let symbol_name = match require_str(args, "symbol_name") {
+        Ok(v) => v,
+        Err(e) => return Ok(e),
+    };
+    let pin_number = match require_str(args, "pin_number") {
+        Ok(v) => v,
+        Err(e) => return Ok(e),
+    };
+    let unit = match opt_u32(args, "unit") {
+        Ok(v) => v,
+        Err(e) => return Ok(e),
+    };
+    let body_style = match opt_u32(args, "body_style") {
+        Ok(v) => v,
+        Err(e) => return Ok(e),
+    };
+    let edit = match SymbolPinEdit::from_args(args) {
+        Ok(edit) => edit,
+        Err(e) => return Ok(e),
+    };
+
+    if !lib_path.is_file() {
+        return Ok(CallToolResult::error_kind(
+            ToolErrorKind::FileNotFound {
+                path: lib_path.display().to_string(),
+            },
+            format!("Symbol library file not found: {}", lib_path.display()),
+        ));
+    }
+    let content = read_consistent(&lib_path)?;
+    let root = match parse_sexp(&content) {
+        Ok(root) if root.head() == Some("kicad_symbol_lib") => root,
+        Ok(_) => {
+            return Ok(invalid_library_argument(
+                "library_path",
+                "file is not a KiCad symbol library (root must be kicad_symbol_lib)",
+            ))
+        }
+        Err(error) => {
+            return Ok(invalid_library_argument(
+                "library_path",
+                format!("symbol library is malformed: {error}"),
+            ))
+        }
+    };
+
+    // The text blocks and the parsed root list the same children in the same
+    // order, so the parsed names select the block to edit.
+    let blocks = find_direct_child_blocks(&content, "kicad_symbol_lib");
+    let nodes = root.children().unwrap_or_default().iter();
+    let mut symbols = nodes
+        .filter(|node| node.children().is_some())
+        .zip(blocks)
+        .filter(|(node, _)| {
+            node.head() == Some("symbol")
+                && node.get(1).and_then(SexpNode::as_str) == Some(symbol_name)
+        });
+    let Some((symbol, (start, end))) = symbols.next() else {
+        return Ok(invalid_library_argument(
+            "symbol_name",
+            format!(
+                "symbol '{symbol_name}' was not found in {}",
+                lib_path.display()
+            ),
+        ));
+    };
+    if symbols.next().is_some() {
+        return Ok(invalid_library_argument(
+            "symbol_name",
+            format!("library defines symbol '{symbol_name}' more than once"),
+        ));
+    }
+
+    let pins = match library_symbol_pins(&content, start, end) {
+        Ok(pins) => pins,
+        Err(reason) => return Ok(invalid_library_argument("symbol_name", reason)),
+    };
+    let numbered: Vec<&SymbolPin> = pins.iter().filter(|p| p.number() == pin_number).collect();
+    let matches: Vec<&SymbolPin> = numbered
+        .iter()
+        .copied()
+        .filter(|pin| unit.is_none_or(|unit| pin.unit == unit))
+        .filter(|pin| body_style.is_none_or(|style| pin.body_style == style))
+        .collect();
+    let pin = match matches.as_slice() {
+        [pin] => *pin,
+        [] => {
+            let reason = if !numbered.is_empty() {
+                let found: Vec<String> = numbered.iter().map(|pin| pin.describe()).collect();
+                format!(
+                    "symbol '{symbol_name}' has no pin '{pin_number}' in the requested unit and \
+                     body style; it is at: {}",
+                    found.join("; ")
+                )
+            } else if let Some(base) = symbol.find_str("extends") {
+                format!(
+                    "symbol '{symbol_name}' has no pins of its own; it inherits them from \
+                     '{base}', so edit the pin there"
+                )
+            } else {
+                format!("symbol '{symbol_name}' has no pin '{pin_number}'")
+            };
+            return Ok(invalid_library_argument("pin_number", reason));
+        }
+        several => {
+            let candidates: Vec<String> = several.iter().map(|pin| pin.describe()).collect();
+            let message = format!(
+                "Pin '{pin_number}' of symbol '{symbol_name}' matches {} pins: {}. Nothing was \
+                 changed; pass unit and/or body_style to choose one.",
+                candidates.len(),
+                candidates.join("; ")
+            );
+            return Ok(CallToolResult::error_kind(
+                ToolErrorKind::AmbiguousTarget {
+                    target: format!("pin {pin_number} of symbol {symbol_name}"),
+                    candidates,
+                },
+                message,
+            ));
+        }
+    };
+
+    // Two pins with one number in the same drawing are an error in KiCad's
+    // symbol checker, and neither could be edited here again.
+    if let Some(number) = edit.number.filter(|number| *number != pin_number) {
+        let allows_duplicates = symbol.find_str("duplicate_pin_numbers_are_jumpers") == Some("yes");
+        let taken = pins
+            .iter()
+            .find(|other| other.number() == number && other.is_drawn_with(pin));
+        if let (Some(taken), false) = (taken, allows_duplicates) {
+            return Ok(invalid_library_argument(
+                "new_number",
+                format!(
+                    "pin '{number}' already exists in symbol '{symbol_name}': {}",
+                    taken.describe()
+                ),
+            ));
+        }
+    }
+
+    let edited = match edit.apply(&content[pin.start..pin.end]) {
+        Ok(edited) => edited,
+        Err(reason) => return Ok(invalid_library_argument("pin_number", reason)),
+    };
+    let edited_node = parse_sexp(&edited)
+        .map_err(|error| anyhow::anyhow!("edited pin does not parse; nothing written: {error}"))?;
+    let new_content = apply_edits(
+        content.clone(),
+        vec![SexpEdit::replace(pin.start, pin.end, edited)],
+    );
+    let changed = new_content != content;
+    if changed {
+        write_atomic_if_unchanged(&lib_path, &content, &new_content)?;
+    }
+
+    Ok(CallToolResult::json(&json!({
+        "success": true,
+        "changed": changed,
+        "library_path": lib_path.display().to_string(),
+        "symbol_name": symbol_name,
+        "unit": pin.unit,
+        "body_style": pin.body_style,
+        "previous": symbol_pin_json(&pin.node),
+        // Read off the pin as written, not echoed from the request.
+        "pin": symbol_pin_json(&edited_node)
+    })))
 }
 
 /// Extract the names of every top-level symbol defined in a `.kicad_sym`
@@ -9271,6 +9771,294 @@ mod tests {
             rc.contains("(pin input inverted (at "),
             "inverted style on a rectangle pin:\n{rc}"
         );
+    }
+
+    // ── edit_symbol_pin ─────────────────────────────────────────────────────
+
+    const EDIT_SYMBOL_PIN_LIB: &str =
+        include_str!("../../tests/fixtures/edit_symbol_pin_kicad10.kicad_sym");
+
+    /// Run `edit_symbol_pin` on a copy of `source`, returning the result and
+    /// the file as it is afterwards.
+    async fn edit_symbol_pin(
+        source: &str,
+        symbol: &str,
+        pin: &str,
+        change: serde_json::Value,
+    ) -> (CallToolResult, String) {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = tmp.path().join("Parts.kicad_sym");
+        std::fs::write(&lib, source).unwrap();
+        let mut args = json!({
+            "library_path": lib.display().to_string(),
+            "symbol_name": symbol,
+            "pin_number": pin
+        });
+        args.as_object_mut()
+            .unwrap()
+            .extend(change.as_object().unwrap().clone());
+        let result = handle_edit_symbol_pin(&args, &test_ctx()).await.unwrap();
+        (result, std::fs::read_to_string(&lib).unwrap())
+    }
+
+    /// `source` with the only occurrence of `from` after `anchor` replaced.
+    /// Independent of the code under test: plain text, spelled out per case.
+    fn replace_after(source: &str, anchor: &str, from: &str, to: &str) -> String {
+        assert_eq!(source.matches(anchor).count(), 1, "{anchor}");
+        let (before, after) = source.split_at(source.find(anchor).unwrap());
+        assert!(after.contains(from), "{from}");
+        format!("{before}{}", after.replacen(from, to, 1))
+    }
+
+    #[tokio::test]
+    async fn edit_symbol_pin_changes_each_field_and_no_other_byte() {
+        // Pin 2 is PART's only passive pin.
+        let anchor = "(pin passive line";
+        let cases = [
+            (json!({"name": "NC"}), "\"RSV\"", "\"NC\""),
+            (json!({"name": ""}), "\"RSV\"", "\"\""),
+            (json!({"name": "A\\\"B"}), "\"RSV\"", "\"A\\\\\\\"B\""),
+            (
+                json!({"new_number": "A1"}),
+                "(number \"2\"",
+                "(number \"A1\"",
+            ),
+            (json!({"type": "no_connect"}), "passive", "no_connect"),
+            (json!({"style": "inverted"}), "line", "inverted"),
+            (json!({"x": -10.16}), "-7.62 -2.54 0", "-10.16 -2.54 0"),
+            (json!({"y": 0}), "-7.62 -2.54 0", "-7.62 0 0"),
+            (json!({"angle": 90}), "-7.62 -2.54 0", "-7.62 -2.54 90"),
+            (json!({"length": 5.08}), "(length 2.54)", "(length 5.08)"),
+        ];
+        let crlf = EDIT_SYMBOL_PIN_LIB.replace('\n', "\r\n");
+        for source in [EDIT_SYMBOL_PIN_LIB, crlf.as_str()] {
+            for (change, from, to) in &cases {
+                let (result, after) = edit_symbol_pin(source, "PART", "2", change.clone()).await;
+                assert!(!result.is_error, "{change}: {result:?}");
+                assert_eq!(after, replace_after(source, anchor, from, to), "{change}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn edit_symbol_pin_applies_every_field_at_once_and_reports_the_pin_as_written() {
+        let (result, after) = edit_symbol_pin(
+            EDIT_SYMBOL_PIN_LIB,
+            "PART",
+            "2",
+            json!({"new_number": "9", "name": "~{EN}", "type": "input", "style": "clock",
+                   "x": 0, "y": 7.62, "angle": 270.0, "length": 3.81}),
+        )
+        .await;
+        assert!(!result.is_error, "{result:?}");
+        let body: serde_json::Value = serde_json::from_str(&result_text(&result)).unwrap();
+        assert_eq!(
+            body["pin"],
+            json!({"number": "9", "name": "~{EN}", "type": "input", "style": "clock",
+                   "x": 0.0, "y": 7.62, "angle": 270.0, "length": 3.81})
+        );
+        assert_eq!(
+            body["previous"],
+            json!({"number": "2", "name": "RSV", "type": "passive", "style": "line",
+                   "x": -7.62, "y": -2.54, "angle": 0.0, "length": 2.54})
+        );
+        assert_eq!(body["changed"], json!(true));
+        assert!(
+            after.contains("(pin input clock\n\t\t\t\t(at 0 7.62 270)\n\t\t\t\t(length 3.81)\n"),
+            "{after}"
+        );
+    }
+
+    #[tokio::test]
+    async fn edit_symbol_pin_uses_unit_and_body_style_to_pick_one_drawing() {
+        // Pin 1 is drawn in both body styles of unit 1.
+        let (result, after) = edit_symbol_pin(
+            EDIT_SYMBOL_PIN_LIB,
+            "GATE",
+            "1",
+            json!({"unit": 1, "type": "bidirectional"}),
+        )
+        .await;
+        let body: serde_json::Value = serde_json::from_str(&result_text(&result)).unwrap();
+        assert!(result.is_error);
+        assert_eq!(body["error"]["kind"], "ambiguous_target", "{body}");
+        assert_eq!(
+            body["error"]["candidates"],
+            json!([
+                "unit 1, body_style 1, name 'A\\B_(in)', at (-7.62, 0)",
+                "unit 1, body_style 2, name 'A\\B_(in)', at (-7.62, 0)"
+            ])
+        );
+        assert_eq!(after, EDIT_SYMBOL_PIN_LIB);
+
+        let (result, after) = edit_symbol_pin(
+            EDIT_SYMBOL_PIN_LIB,
+            "GATE",
+            "1",
+            json!({"body_style": 2, "type": "bidirectional"}),
+        )
+        .await;
+        assert!(!result.is_error, "{result:?}");
+        assert_eq!(
+            after,
+            replace_after(
+                EDIT_SYMBOL_PIN_LIB,
+                "(symbol \"GATE_1_2\"",
+                "(pin input",
+                "(pin bidirectional"
+            )
+        );
+
+        // The same number in two units needs `unit`.
+        let shared = EDIT_SYMBOL_PIN_LIB.replace("(number \"14\"", "(number \"1\"");
+        let (result, after) =
+            edit_symbol_pin(&shared, "GATE", "1", json!({"unit": 3, "name": "V"})).await;
+        assert!(!result.is_error, "{result:?}");
+        assert_eq!(after, shared.replace("\"VCC\"", "\"V\""));
+    }
+
+    #[tokio::test]
+    async fn edit_symbol_pin_refuses_without_changing_the_file() {
+        for (symbol, pin, change, kind, needle) in [
+            (
+                "NOPE",
+                "1",
+                json!({"name": "X"}),
+                "invalid_argument",
+                "'NOPE' was not found",
+            ),
+            // A sub-symbol is not a library symbol.
+            (
+                "PART_1_1",
+                "1",
+                json!({"name": "X"}),
+                "invalid_argument",
+                "was not found",
+            ),
+            (
+                "PART",
+                "99",
+                json!({"name": "X"}),
+                "invalid_argument",
+                "no pin '99'",
+            ),
+            (
+                "PART",
+                "1",
+                json!({"name": "X", "unit": 2}),
+                "invalid_argument",
+                "unit 1, body_style 1",
+            ),
+            (
+                "GATE_ALT",
+                "7",
+                json!({"name": "X"}),
+                "invalid_argument",
+                "inherits them from 'GATE'",
+            ),
+            // Stacked pins sharing a number cannot be told apart.
+            (
+                "PART",
+                "3",
+                json!({"name": "X", "unit": 1, "body_style": 1}),
+                "ambiguous_target",
+                "2 pins",
+            ),
+            (
+                "PART",
+                "1",
+                json!({"new_number": "2"}),
+                "invalid_argument",
+                "already exists",
+            ),
+            (
+                "PART",
+                "1",
+                json!({"new_number": ""}),
+                "invalid_argument",
+                "non-empty",
+            ),
+            (
+                "PART",
+                "1",
+                json!({"new_number": "1 2"}),
+                "invalid_argument",
+                "whitespace",
+            ),
+            (
+                "PART",
+                "1",
+                json!({"name": "A B"}),
+                "invalid_argument",
+                "underscores",
+            ),
+            (
+                "PART",
+                "1",
+                json!({"type": "not_connected"}),
+                "invalid_argument",
+                "no_connect",
+            ),
+            (
+                "PART",
+                "1",
+                json!({"style": "wavy"}),
+                "invalid_argument",
+                "inverted",
+            ),
+            ("PART", "1", json!({"angle": 45}), "invalid_argument", "270"),
+            (
+                "PART",
+                "1",
+                json!({"length": -1}),
+                "invalid_argument",
+                "negative",
+            ),
+            ("PART", "1", json!({"x": "1"}), "invalid_argument", "number"),
+            (
+                "PART",
+                "1",
+                json!({}),
+                "invalid_argument",
+                "nothing to change",
+            ),
+        ] {
+            let (result, after) =
+                edit_symbol_pin(EDIT_SYMBOL_PIN_LIB, symbol, pin, change.clone()).await;
+            let text = result_text(&result);
+            assert!(result.is_error, "{symbol} {pin} {change}: {text}");
+            let body: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(body["error"]["kind"], kind, "{change}: {text}");
+            assert!(text.contains(needle), "{symbol} {pin} {change}: {text}");
+            assert_eq!(after, EDIT_SYMBOL_PIN_LIB, "{symbol} {pin} {change}");
+        }
+
+        let footprint = "(footprint \"X\" (pad \"1\" smd rect))";
+        let (result, after) = edit_symbol_pin(footprint, "X", "1", json!({"name": "Y"})).await;
+        assert!(result_text(&result).contains("not a KiCad symbol library"));
+        assert_eq!(after, footprint);
+    }
+
+    #[tokio::test]
+    async fn edit_symbol_pin_allows_a_shared_number_where_kicad_does() {
+        // Other units are separate drawings.
+        let (result, _) = edit_symbol_pin(
+            EDIT_SYMBOL_PIN_LIB,
+            "GATE",
+            "4",
+            json!({"body_style": 1, "new_number": "1"}),
+        )
+        .await;
+        assert!(!result.is_error, "{result:?}");
+
+        let jumpers = replace_after(
+            EDIT_SYMBOL_PIN_LIB,
+            "(symbol \"PART\"",
+            "(duplicate_pin_numbers_are_jumpers no)",
+            "(duplicate_pin_numbers_are_jumpers yes)",
+        );
+        let (result, _) = edit_symbol_pin(&jumpers, "PART", "1", json!({"new_number": "2"})).await;
+        assert!(!result.is_error, "{result:?}");
     }
 
     #[tokio::test]

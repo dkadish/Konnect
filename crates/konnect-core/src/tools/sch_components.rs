@@ -5779,6 +5779,67 @@ mod tests {
         assert_eq!(body["unchanged"], json!(["Device:R"]));
     }
 
+    /// An `edit_symbol_pin` library edit reaches a placed symbol through
+    /// `update_symbols_from_library`.
+    #[tokio::test]
+    async fn an_edited_library_pin_reaches_the_schematic() {
+        let (symdir, _env) = stub_symbol_dir();
+        let path = symdir.path().join("edited_pin.kicad_sch");
+        let ctx = test_ctx();
+        handle_create_schematic(&json!({ "path": path.display().to_string() }), &ctx)
+            .await
+            .unwrap();
+        let placed = handle_add_schematic_component(
+            &json!({ "schematic": path.display().to_string(), "lib_id": "Device:R",
+                     "reference": "R1", "x": 100.0, "y": 100.0 }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+        assert!(!placed.is_error, "{placed:?}");
+
+        let lib = symdir
+            .path()
+            .join("Device.kicad_symdir")
+            .join("R.kicad_sym");
+        let edited = crate::tools::library::handle_edit_symbol_pin(
+            &json!({ "library_path": lib.display().to_string(), "symbol_name": "R",
+                     "pin_number": "2", "name": "RESERVED", "type": "no_connect" }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+        assert!(!edited.is_error, "{edited:?}");
+
+        let done = handle_update_symbols_from_library(
+            &json!({ "schematic": path.display().to_string() }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+        assert!(!done.is_error, "{done:?}");
+        let after = konnect_sexp::parse_sexp(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let symbol = after.find("lib_symbols").unwrap().find("symbol").unwrap();
+        let pins = symbol.find("symbol").unwrap().find_all("pin");
+        let observed: Vec<_> = pins
+            .iter()
+            .map(|pin| {
+                (
+                    pin.find_str("number"),
+                    pin.get(1).and_then(|t| t.as_str()),
+                    pin.find_str("name"),
+                )
+            })
+            .collect();
+        assert_eq!(
+            observed,
+            [
+                (Some("1"), Some("passive"), Some("~")),
+                (Some("2"), Some("no_connect"), Some("RESERVED")),
+            ]
+        );
+    }
+
     #[tokio::test]
     async fn update_symbols_from_library_rejects_an_unknown_reference() {
         let (_symdir, _env) = stub_symbol_dir();
