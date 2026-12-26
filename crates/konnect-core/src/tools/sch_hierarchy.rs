@@ -1058,7 +1058,7 @@ fn apply_hierarchy_prospective_fault(source: String) -> String {
     })
 }
 
-/// Commit `command`, together with `child` when given, after validating the
+/// Commit `command`, together with any `children`, after validating the
 /// exact prospective text, then independently verify the saved document.
 fn commit_verified_sheet_mutation(
     path: &Path,
@@ -1066,7 +1066,7 @@ fn commit_verified_sheet_mutation(
     command: &SchematicCommand,
     intent: &SheetMutationIntent,
     operation: &str,
-    child: Option<FileTransition>,
+    children: Vec<FileTransition>,
 ) -> anyhow::Result<Option<CallToolResult>> {
     let (prepared, _) = prepare_command(path, before, command)?;
     let prospective_source = prepared.clone();
@@ -1085,19 +1085,15 @@ fn commit_verified_sheet_mutation(
         return Ok(Some(sheet_precommit_refusal(path, reason)));
     }
 
-    match child {
-        None => {
-            commit_command(path, command)?;
-        }
-        Some(child) => {
-            commit_file_transaction(
-                parent_dir(path),
-                vec![
-                    FileTransition::replace(path, before.to_owned(), prepared),
-                    child,
-                ],
-            )?;
-        }
+    if children.is_empty() {
+        commit_command(path, command)?;
+    } else {
+        let mut transitions = children;
+        transitions.push(FileTransition::replace(path, before.to_owned(), prepared));
+        commit_file_transaction(
+            transaction_folder(&parent_dir(path), &transitions),
+            transitions,
+        )?;
     }
     let committed = match cse::Schematic::load(path) {
         Ok(schematic) => schematic,
@@ -1140,7 +1136,7 @@ fn commit_edited_sheet_item(
         uuid: uuid.to_owned(),
         expected: intended.to_sexp(),
     };
-    commit_verified_sheet_mutation(path, before, &command, &intent, label, None)
+    commit_verified_sheet_mutation(path, before, &command, &intent, label, Vec::new())
 }
 
 /// Read one sheet pin back off the file a write has just committed, so a
@@ -1266,27 +1262,11 @@ enum ChildLink {
     /// Exactly these paths: the hierarchy was read in full, so any other path
     /// names a sheet that is gone.
     Exact(Vec<String>),
-    /// This path besides the recorded ones, which cannot be proven stale.
-    Added(String),
+    /// These paths besides the recorded ones, which cannot be proven stale.
+    Added(Vec<String>),
 }
 
 impl ChildLink {
-    fn command(
-        &self,
-        source: &str,
-        project_name: &str,
-        label: &str,
-    ) -> Result<Option<SchematicCommand>, konnect_sexp::SexpError> {
-        match self {
-            Self::Exact(paths) => {
-                SchematicCommand::set_symbol_instance_paths(source, project_name, paths, label)
-            }
-            Self::Added(path) => {
-                SchematicCommand::ensure_symbol_instance_path(source, project_name, path, label)
-            }
-        }
-    }
-
     /// The child's replacement source and how many symbols it changes, or
     /// `None` when every symbol already records the wanted paths.
     fn prepare(
@@ -1295,12 +1275,31 @@ impl ChildLink {
         child_before: &str,
         project_name: &str,
         label: &str,
-    ) -> anyhow::Result<Option<(String, usize)>> {
-        let Some(command) = self.command(child_before, project_name, label)? else {
-            return Ok(None);
+    ) -> Result<Option<(String, usize)>, konnect_sexp::SexpError> {
+        let steps = match self {
+            Self::Exact(_) => 1,
+            Self::Added(paths) => paths.len(),
         };
-        let (after, _) = prepare_command(child_path, child_before, &command)?;
-        Ok(Some((after, command.changes.len())))
+        let mut source = child_before.to_owned();
+        let mut changed = HashSet::new();
+        for step in 0..steps {
+            let command = match self {
+                Self::Exact(paths) => {
+                    SchematicCommand::set_symbol_instance_paths(&source, project_name, paths, label)
+                }
+                Self::Added(paths) => SchematicCommand::ensure_symbol_instance_path(
+                    &source,
+                    project_name,
+                    &paths[step],
+                    label,
+                ),
+            }?;
+            if let Some(command) = command {
+                source = prepare_command(child_path, &source, &command)?.0;
+                changed.extend(command.changes.iter().map(|change| change.id.to_string()));
+            }
+        }
+        Ok((!changed.is_empty()).then_some((source, changed.len())))
     }
 
     /// `mutation_outcome_uncertain` when the committed child does not hold
@@ -1314,7 +1313,7 @@ impl ChildLink {
     ) -> Option<CallToolResult> {
         let reason = match read_consistent(child_path) {
             Err(error) => format!("the child file could not be read back: {error}"),
-            Ok(committed) => match self.command(&committed, project_name, "readback") {
+            Ok(committed) => match self.prepare(child_path, &committed, project_name, "readback") {
                 Err(error) => format!("the child file's instances could not be read: {error}"),
                 Ok(Some(_)) => format!(
                     "the child file's symbols do not record the expected instance paths for \
@@ -1345,58 +1344,193 @@ impl ChildLink {
     }
 }
 
-/// The edit that drops a deleted sheet's path from its file's symbols.
-struct ChildUnlink {
-    project_name: String,
+/// One file whose symbols are re-keyed along with a sheet edit.
+struct Relink {
+    path: PathBuf,
     link: ChildLink,
     transition: FileTransition,
     changed: usize,
 }
 
-/// Unlink a deleted sheet's file when other sheets still place it. `None`
-/// when nothing changes, nothing else places the file, the hierarchy cannot
-/// be read in full to prove which of its paths are gone, or the file cannot
-/// be patched; none of these stops the sheet itself being deleted. An
-/// unplaced file keeps its paths, so adding the sheet back reconciles them.
-fn remaining_child_link(
+impl Relink {
+    /// `None` when the file already records what `link` asks for.
+    fn new(
+        path: &Path,
+        before: String,
+        link: ChildLink,
+        project_name: &str,
+        label: &str,
+    ) -> anyhow::Result<Option<Self>> {
+        Ok(link
+            .prepare(path, &before, project_name, label)?
+            .map(|(after, changed)| Self {
+                path: path.to_path_buf(),
+                link,
+                transition: FileTransition::replace(path, before, after),
+                changed,
+            }))
+    }
+}
+
+/// The sheet files placed below one file: each with the sheet symbol UUID
+/// chains (`/a/b`) that lead to it from there.
+#[derive(Default)]
+struct SheetsBelow {
+    files: BTreeMap<PathBuf, Vec<String>>,
+    /// Whether some sheet on the way could not be read.
+    incomplete: bool,
+}
+
+impl SheetsBelow {
+    fn of(path: &Path, schematic: &cse::Schematic) -> Self {
+        let mut below = Self::default();
+        below.collect(path, schematic, "", &mut Vec::new());
+        below
+    }
+
+    fn collect(
+        &mut self,
+        path: &Path,
+        schematic: &cse::Schematic,
+        chain: &str,
+        ancestors: &mut Vec<PathBuf>,
+    ) {
+        let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        if ancestors.contains(&canonical) {
+            return;
+        }
+        if ancestors.len() > MAX_HIERARCHY_DEPTH {
+            self.incomplete = true;
+            return;
+        }
+        ancestors.push(canonical);
+        for sheet in schematic.sheets.iter() {
+            let child = parent_dir(path).join(sheet.file());
+            let Ok(loaded) = cse::Schematic::load(&child) else {
+                self.incomplete = true;
+                continue;
+            };
+            let child = child.canonicalize().unwrap_or(child);
+            let chain = format!("{chain}/{}", sheet.uuid);
+            self.collect(&child, &loaded, &chain, ancestors);
+            if !ancestors.contains(&child) {
+                self.files.entry(child).or_default().push(chain);
+            }
+        }
+        ancestors.pop();
+    }
+}
+
+/// Key the sheets nested in a newly placed file through its new place at
+/// `placed_at`. They are not opened by the edit itself, but each gains a
+/// hierarchy path for every way the placed file leads to it.
+fn link_sheets_below(
+    located: &SheetParent,
+    placed: &Path,
+    source: &str,
+    placed_at: &str,
+) -> anyhow::Result<Vec<Relink>> {
+    let below = SheetsBelow::of(
+        placed,
+        &cse::Schematic::from_source(placed, source.to_owned())?,
+    );
+    let mut relinks = Vec::new();
+    for (file, chains) in &below.files {
+        if super::same_schematic_document(file, &located.root_schematic) {
+            continue;
+        }
+        let added: Vec<String> = chains
+            .iter()
+            .map(|chain| format!("{placed_at}{chain}"))
+            .collect();
+        let link = match located.live_paths_of(file) {
+            Some(mut live) if !below.incomplete => {
+                live.extend(added);
+                ChildLink::Exact(live)
+            }
+            _ => ChildLink::Added(added),
+        };
+        relinks.extend(Relink::new(
+            file,
+            read_consistent(file)?,
+            link,
+            &located.project_name,
+            "Link nested sheet symbols",
+        )?);
+    }
+    Ok(relinks)
+}
+
+/// Check each committed file against the paths it was given.
+fn verify_relinks(
+    relinks: &[(PathBuf, ChildLink)],
+    project_name: &str,
+    operation: &str,
+) -> Option<CallToolResult> {
+    relinks
+        .iter()
+        .find_map(|(path, link)| link.verify(path, project_name, operation))
+}
+
+/// The edits that drop a deleted sheet's paths from the symbols of its file
+/// and of the sheets below it, where other sheets still place them. A file is
+/// left out when nothing in it changes, nothing else places it, the hierarchy
+/// cannot be read in full to prove which of its paths are gone, or it cannot
+/// be patched; none of these stops the sheet itself being deleted. An unplaced
+/// file keeps its paths, so adding the sheet back reconciles them.
+fn remaining_child_links(
     parent_path: &Path,
     parent_uuid: &str,
     child_path: &Path,
     sheet_uuid: &str,
-) -> Option<ChildUnlink> {
-    if !child_path.is_file() {
-        return None;
-    }
-    let located = locate_sheet_parent(parent_path, parent_uuid, None).ok()?;
-    let live = located.live_paths_of(child_path)?;
+) -> (String, Vec<Relink>) {
+    let Ok(located) = locate_sheet_parent(parent_path, parent_uuid, None) else {
+        return Default::default();
+    };
+    let Ok(child) = cse::Schematic::load(child_path) else {
+        return Default::default();
+    };
     let deleted: Vec<String> = located
         .instance_paths
         .iter()
-        .map(|path| format!("{path}/{sheet_uuid}"))
+        .map(|path| format!("{path}/{sheet_uuid}/"))
         .collect();
-    let remaining: Vec<String> = live
-        .into_iter()
-        .filter(|path| !deleted.contains(path))
+    let below = SheetsBelow::of(child_path, &child).files.into_keys();
+    let relinks = std::iter::once(child_path.to_path_buf())
+        .chain(below)
+        .filter_map(|file| {
+            let mut remaining = located.live_paths_of(&file)?;
+            remaining.retain(|path| {
+                !deleted
+                    .iter()
+                    .any(|gone| format!("{path}/").starts_with(gone))
+            });
+            if remaining.is_empty() {
+                return None;
+            }
+            Relink::new(
+                &file,
+                read_consistent(&file).ok()?,
+                ChildLink::Exact(remaining),
+                &located.project_name,
+                "Unlink deleted sheet's symbols",
+            )
+            .ok()?
+        })
         .collect();
-    if remaining.is_empty() {
-        return None;
+    (located.project_name, relinks)
+}
+
+/// The deepest folder holding every transition, where one journal can cover
+/// them all: `folder` itself unless a nested sheet lies outside it.
+fn transaction_folder(folder: &Path, transitions: &[FileTransition]) -> PathBuf {
+    let resolve = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let mut shared = resolve(folder);
+    for transition in transitions {
+        let target = resolve(&parent_dir(transition.path()));
+        while !target.starts_with(&shared) && shared.pop() {}
     }
-    let link = ChildLink::Exact(remaining);
-    let child_before = read_consistent(child_path).ok()?;
-    let (child_after, changed) = link
-        .prepare(
-            child_path,
-            &child_before,
-            &located.project_name,
-            "Unlink deleted sheet's symbols",
-        )
-        .ok()??;
-    Some(ChildUnlink {
-        project_name: located.project_name,
-        link,
-        transition: FileTransition::replace(child_path, child_before, child_after),
-        changed,
-    })
+    shared
 }
 
 // ─── Handlers ───────────────────────────────────────────────────────────────
@@ -1517,32 +1651,31 @@ async fn handle_add_hierarchical_sheet(
         parent_after,
     )];
     let mut patched = 0usize;
-    let mut child_link = None;
+    let mut links = Vec::new();
     if let Some(child_before) = child_before {
         // The child keeps the paths its other sheets still give it and gains
         // the new one. Paths naming a deleted sheet are dropped, but only when
         // the whole hierarchy could be read to prove they are gone.
         let hierarchy_path = format!("{parent_instance_path}/{sheet_uuid}");
+        let mut relinks = link_sheets_below(&located, &child_path, &child_before, &hierarchy_path)?;
         let link = match located.live_paths_of(&child_path) {
             Some(mut live) => {
                 live.push(hierarchy_path);
                 ChildLink::Exact(live)
             }
-            None => ChildLink::Added(hierarchy_path),
+            None => ChildLink::Added(vec![hierarchy_path]),
         };
-        if let Some((child_after, changed)) = link.prepare(
+        relinks.extend(Relink::new(
             &child_path,
-            &child_before,
+            child_before,
+            link,
             &project_name,
             "Link hierarchical child symbols",
-        )? {
-            patched = changed;
-            transitions.push(FileTransition::replace(
-                &child_path,
-                child_before,
-                child_after,
-            ));
-            child_link = Some(link);
+        )?);
+        for relink in relinks {
+            patched += relink.changed;
+            transitions.push(relink.transition);
+            links.push((relink.path, relink.link));
         }
     } else {
         transitions.push(FileTransition::create(
@@ -1550,11 +1683,9 @@ async fn handle_add_hierarchical_sheet(
             konnect_sexp::schematic::format_blank_schematic(),
         ));
     }
-    commit_file_transaction(&dir, transitions)?;
+    commit_file_transaction(transaction_folder(&dir, &transitions), transitions)?;
 
-    if let Some(error) = child_link
-        .and_then(|link| link.verify(&child_path, &project_name, "add_hierarchical_sheet"))
-    {
+    if let Some(error) = verify_relinks(&links, &project_name, "add_hierarchical_sheet") {
         return Ok(error);
     }
     let committed = cse::Schematic::load(&parent_path)?;
@@ -2042,34 +2173,31 @@ async fn handle_delete_sheet(args: &Value, _ctx: &ToolContext) -> anyhow::Result
                 SchematicCommand::delete_item(&before, ItemId::new(uuid.clone())?, "Delete sheet")?;
             let intent = SheetMutationIntent::Absent { uuid: uuid.clone() };
             let child_path = parent_dir(&sch_path).join(&child_file);
-            let unlink = sch.uuid.as_deref().and_then(|parent_uuid| {
-                remaining_child_link(&sch_path, parent_uuid, &child_path, &uuid)
-            });
-            let (transition, unlinked) = match unlink {
-                Some(ChildUnlink {
-                    project_name,
-                    link,
-                    transition,
-                    changed,
-                }) => (Some(transition), Some((link, project_name, changed))),
-                None => (None, None),
-            };
+            let (project_name, relinks) = sch
+                .uuid
+                .as_deref()
+                .map(|parent_uuid| {
+                    remaining_child_links(&sch_path, parent_uuid, &child_path, &uuid)
+                })
+                .unwrap_or_default();
+            let unlinked: usize = relinks.iter().map(|relink| relink.changed).sum();
+            let (transitions, links): (Vec<_>, Vec<_>) = relinks
+                .into_iter()
+                .map(|relink| (relink.transition, (relink.path, relink.link)))
+                .unzip();
             if let Some(error) = commit_verified_sheet_mutation(
                 &sch_path,
                 &before,
                 &command,
                 &intent,
                 "delete_sheet",
-                transition,
+                transitions,
             )? {
                 return Ok(error);
             }
-            if let Some(error) = unlinked.as_ref().and_then(|(link, project_name, _)| {
-                link.verify(&child_path, project_name, "delete_sheet")
-            }) {
+            if let Some(error) = verify_relinks(&links, &project_name, "delete_sheet") {
                 return Ok(error);
             }
-            let unlinked = unlinked.map_or(0, |(_, _, changed)| changed);
             Ok(CallToolResult::json(&json!({
                 "deleted": sheet_name,
                 "child_file_preserved": child_file,
@@ -2168,7 +2296,7 @@ async fn handle_duplicate_sheet(
         Ok(path) => path,
         Err(error) => return Ok(error),
     };
-    let project_name = located.project_name;
+    let project_name = located.project_name.clone();
     let page = next_free_page(&parent, &project_name).to_string();
     let parent_base = if located.is_root {
         ensure_hierarchy_root_footer(&parent_base)?
@@ -2207,8 +2335,10 @@ async fn handle_duplicate_sheet(
     let duplicated_uuid = uuid::Uuid::new_v4().to_string();
     let duplicated_base = replace_source_root_uuid(&refreshed_child, &duplicated_uuid)?;
     // The copy is placed once, so it drops the source's paths in this project.
-    let link = ChildLink::Exact(vec![format!("{parent_instance_path}/{sheet_uuid}")]);
-    let (duplicated_after, patched) = match link.prepare(
+    let copied_at = format!("{parent_instance_path}/{sheet_uuid}");
+    let relinks = link_sheets_below(&located, &new_child, &duplicated_base, &copied_at)?;
+    let link = ChildLink::Exact(vec![copied_at]);
+    let (duplicated_after, mut patched) = match link.prepare(
         &new_child,
         &duplicated_base,
         &project_name,
@@ -2217,14 +2347,18 @@ async fn handle_duplicate_sheet(
         Some(prepared) => prepared,
         None => (duplicated_base, 0),
     };
-    commit_file_transaction(
-        &dir,
-        vec![
-            FileTransition::replace(&sch_path, parent_before, parent_after),
-            FileTransition::create(&new_child, duplicated_after),
-        ],
-    )?;
-    if let Some(error) = link.verify(&new_child, &project_name, "duplicate_sheet") {
+    let mut transitions = vec![
+        FileTransition::replace(&sch_path, parent_before, parent_after),
+        FileTransition::create(&new_child, duplicated_after),
+    ];
+    let mut links = vec![(new_child.clone(), link)];
+    for relink in relinks {
+        patched += relink.changed;
+        transitions.push(relink.transition);
+        links.push((relink.path, relink.link));
+    }
+    commit_file_transaction(transaction_folder(&dir, &transitions), transitions)?;
+    if let Some(error) = verify_relinks(&links, &project_name, "duplicate_sheet") {
         return Ok(error);
     }
 
@@ -6250,7 +6384,7 @@ mod instance_path_lifecycle_tests {
         let error = verify(super::ChildLink::Exact(vec![live.clone()])).unwrap();
         assert!(error.contains("do not record the expected"), "{error}");
         // An added path only has to be present.
-        assert!(verify(super::ChildLink::Added(live)).is_none());
+        assert!(verify(super::ChildLink::Added(vec![live])).is_none());
     }
 
     #[tokio::test]
@@ -6523,5 +6657,153 @@ mod instance_path_lifecycle_tests {
         let live = format!("/{ROOT}/{}", sheet_uuid(&root, "Copy"));
         assert_eq!(recorded(&copy), vec![("R1".to_owned(), demo(&[live]))]);
         writable(&copy).unwrap();
+    }
+
+    async fn done(tool: &str, arguments: Value) -> Value {
+        let (failed, body) = served(tool, arguments).await;
+        assert!(!failed, "{tool}: {body}");
+        body
+    }
+
+    /// Leaf placed in Mid, as the fixture's README describes.
+    async fn with_leaf_in_mid() -> (TempDir, PathBuf, PathBuf) {
+        let (tmp, root) = project();
+        let mid = tmp.path().join("mid.kicad_sch");
+        done(
+            "add_hierarchical_sheet",
+            json!({"schematic": mid, "sheet_file": "leaf.kicad_sch", "sheet_name": "Leaf"}),
+        )
+        .await;
+        (tmp, root, mid)
+    }
+
+    #[tokio::test]
+    async fn a_duplicate_inside_a_child_sheet_is_keyed_from_the_root() {
+        let (tmp, _root, mid) = with_leaf_in_mid().await;
+        done(
+            "duplicate_sheet",
+            json!({"schematic": mid, "source_sheet_name": "Leaf",
+                   "new_sheet_name": "Copy", "new_file": "copy.kicad_sch"}),
+        )
+        .await;
+        let copy = tmp.path().join("copy.kicad_sch");
+        let live = format!("/{ROOT}/{MID}/{}", sheet_uuid(&mid, "Copy"));
+        assert_eq!(recorded(&copy), vec![("R3".to_owned(), demo(&[live]))]);
+        writable(&copy).unwrap();
+    }
+
+    /// Placing a file again also places every sheet nested in it again.
+    #[tokio::test]
+    async fn placing_a_file_with_a_nested_sheet_keys_the_nested_symbols_too() {
+        let (tmp, root, mid) = with_leaf_in_mid().await;
+        let leaf = tmp.path().join("leaf.kicad_sch");
+        let nested = sheet_uuid(&mid, "Leaf");
+        let first = format!("/{ROOT}/{MID}/{nested}");
+
+        let body = done(
+            "add_hierarchical_sheet",
+            json!({"schematic": root, "sheet_file": "mid.kicad_sch", "sheet_name": "Mid 2"}),
+        )
+        .await;
+        let second = format!("/{ROOT}/{}/{nested}", sheet_uuid(&root, "Mid 2"));
+        assert_eq!(
+            recorded(&leaf),
+            vec![("R3".to_owned(), demo(&[first.clone(), second]))]
+        );
+        assert_eq!(body["patched_symbol_instances"], json!(1));
+        writable(&leaf).unwrap();
+
+        let body = done(
+            "delete_sheet",
+            json!({"schematic": root, "sheet_name": "Mid 2"}),
+        )
+        .await;
+        assert_eq!(recorded(&leaf), vec![("R3".to_owned(), demo(&[first]))]);
+        assert_eq!(body["unlinked_symbol_instances"], json!(1));
+        writable(&leaf).unwrap();
+    }
+
+    /// The copy's own sheet symbols get new UUIDs, so the file they share with
+    /// the source is reached by a path no one has seen before.
+    #[tokio::test]
+    async fn duplicating_a_file_with_a_nested_sheet_keys_the_nested_symbols_too() {
+        let (tmp, root, mid) = with_leaf_in_mid().await;
+        let leaf = tmp.path().join("leaf.kicad_sch");
+        done(
+            "duplicate_sheet",
+            json!({"schematic": root, "source_sheet_name": "Mid",
+                   "new_sheet_name": "Mid 2", "new_file": "mid2.kicad_sch"}),
+        )
+        .await;
+        let copy = tmp.path().join("mid2.kicad_sch");
+        let live = [
+            format!("/{ROOT}/{MID}/{}", sheet_uuid(&mid, "Leaf")),
+            format!(
+                "/{ROOT}/{}/{}",
+                sheet_uuid(&root, "Mid 2"),
+                sheet_uuid(&copy, "Leaf")
+            ),
+        ];
+        assert_ne!(sheet_uuid(&mid, "Leaf"), sheet_uuid(&copy, "Leaf"));
+        assert_eq!(recorded(&leaf), vec![("R3".to_owned(), demo(&live))]);
+        writable(&leaf).unwrap();
+    }
+
+    /// A nested parent whose child lies above it: the edit spans two folders.
+    #[tokio::test]
+    async fn a_shared_sheet_outside_the_parents_folder_can_still_be_unlinked() {
+        let (tmp, root) = project();
+        let folder = tmp.path().join("sub");
+        std::fs::create_dir(&folder).unwrap();
+        let mid = folder.join("mid.kicad_sch");
+        std::fs::rename(tmp.path().join("mid.kicad_sch"), &mid).unwrap();
+        let source = std::fs::read_to_string(&root).unwrap();
+        std::fs::write(
+            &root,
+            source.replace("\"mid.kicad_sch\"", "\"sub/mid.kicad_sch\""),
+        )
+        .unwrap();
+        std::fs::rename(
+            tmp.path().join("leaf.kicad_sch"),
+            folder.join("leaf.kicad_sch"),
+        )
+        .unwrap();
+        done(
+            "add_hierarchical_sheet",
+            json!({"schematic": mid, "sheet_file": "leaf.kicad_sch", "sheet_name": "Leaf"}),
+        )
+        .await;
+        // Point the nested sheet at the file the root also places.
+        let nested = std::fs::read_to_string(&mid).unwrap();
+        std::fs::write(
+            &mid,
+            nested.replace("\"leaf.kicad_sch\"", "\"../shared.kicad_sch\""),
+        )
+        .unwrap();
+        let shared = tmp.path().join("shared.kicad_sch");
+        let before = recorded(&shared);
+        let source = std::fs::read_to_string(&shared).unwrap();
+        let instance = format!("(path \"/{ROOT}/{SHARED_B}\"");
+        let nested_path = format!("/{ROOT}/{MID}/{}", sheet_uuid(&mid, "Leaf"));
+        assert!(source.contains(&instance));
+        std::fs::write(
+            &shared,
+            source.replace(
+                &instance,
+                &format!(
+                    "(path \"{nested_path}\"\n\t\t\t\t\t(reference \"R2\")\n\t\t\t\t\t(unit 1)\n\t\t\t\t)\n\t\t\t\t{instance}"
+                ),
+            ),
+        )
+        .unwrap();
+        writable(&shared).unwrap();
+
+        done(
+            "delete_sheet",
+            json!({"schematic": mid, "sheet_name": "Leaf"}),
+        )
+        .await;
+        assert_eq!(recorded(&shared), before);
+        writable(&shared).unwrap();
     }
 }

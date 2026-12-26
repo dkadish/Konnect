@@ -72,6 +72,9 @@ another project name are kept.
   symbols it changed. A file nothing else places is left untouched.
 - `duplicate_sheet` keys the copy's symbols to the new sheet only, not also to
   the source's sheets.
+- All three do the same for sheets nested in the file: placing or deleting a
+  file also re-keys the symbols of every sheet below it, and the counts of
+  changed symbols include them.
 - A sheet added inside a child sheet is keyed from the project root through
   that sheet, as KiCad resolves it, rather than from the child file's own UUID.
   `project_name` for `add_hierarchical_sheet` and `duplicate_sheet` now
