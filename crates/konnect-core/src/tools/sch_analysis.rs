@@ -611,7 +611,7 @@ fn sheet_orphans(tree: &konnect_sexp::SexpNode, tolerance: f64) -> Vec<serde_jso
     }
 
     // Labels connect anywhere along a wire, not only at its endpoint, or
-    // directly on a bare symbol pin. Only real labels are reported: a power
+    // directly on a bare symbol pin or sheet pin. Only real labels are reported: a power
     // symbol that connects to nothing is an unconnected pin, below, and
     // reporting it twice would be a second answer to one question.
     for label in index
@@ -622,6 +622,7 @@ fn sheet_orphans(tree: &konnect_sexp::SexpNode, tolerance: f64) -> Vec<serde_jso
         if !index.on_wire(label.x, label.y)
             && !index.on_bus(label.x, label.y)
             && !index.has_pin(label.x, label.y)
+            && !index.has_sheet_pin(label.x, label.y)
         {
             all.push(json!({
                 "type": "floating_label",
@@ -1645,6 +1646,29 @@ mod orphan_item_tests {
             of_type(&items, "dangling_wire_end").is_empty(),
             "both ends terminate: {items:?}"
         );
+    }
+
+    /// KiCad 10.0.8 joins a label to the sheet pin it sits on: its netlist
+    /// carries the net into the sheet, and its ERC reports `label_dangling` only
+    /// for the labels that touch nothing. `BESIDE` is on the sheet's edge, not
+    /// on the pin.
+    #[tokio::test]
+    async fn a_label_on_a_sheet_pin_is_not_floating() {
+        let sheet = r#"  (sheet (at 180 95) (size 10 20) (uuid "s1")
+    (property "Sheetname" "sub" (at 180 95 0))
+    (property "Sheetfile" "sub.kicad_sch" (at 180 95 0))
+    (pin "SIG" input (at 190 100 0) (uuid "sp1"))
+  )
+  (label "ON_PIN" (at 190 100 0) (uuid "l8"))
+  (label "BESIDE" (at 190 105 0) (uuid "l9"))
+"#;
+        let items = orphans(sheet).await;
+        let mut floating: Vec<&str> = of_type(&items, "floating_label")
+            .iter()
+            .map(|item| item["net"].as_str().unwrap())
+            .collect();
+        floating.sort();
+        assert_eq!(floating, ["BESIDE", "ORPHAN"], "{items:?}");
     }
 
     #[tokio::test]
