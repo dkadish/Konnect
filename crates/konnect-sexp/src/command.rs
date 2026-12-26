@@ -321,13 +321,71 @@ impl SchematicCommand {
                 return Ok(None);
             }
             let (mut replacement, kept) =
-                remove_symbol_instance_paths(symbol, project_name, &wanted)?;
+                remove_instance_paths(symbol, "symbol", project_name, &wanted)?;
             for path in wanted.iter().filter(|path| !kept.contains(path)) {
                 replacement =
                     insert_symbol_instance_path(&replacement, project_name, path, reference, unit)?;
             }
             Ok(Some(replacement))
         })
+    }
+
+    /// Give every sheet symbol a page entry under `project_name` for each of
+    /// `paths`, the hierarchy paths of the document itself. Entries already
+    /// there keep their page; new ones are numbered from `next_page`, which
+    /// is advanced past them. With `exact`, the project's other entries are
+    /// removed. Returns `None` when nothing has to change.
+    ///
+    /// # Errors
+    ///
+    /// Fails when a sheet symbol lacks a UUID or has malformed instance data,
+    /// or the replacements fail command validation.
+    pub fn set_sheet_page_paths(
+        source: &str,
+        project_name: &str,
+        paths: &[String],
+        exact: bool,
+        next_page: &mut u32,
+        label: impl Into<String>,
+    ) -> Result<Option<Self>, SexpError> {
+        let mut wanted = paths.to_vec();
+        wanted.sort();
+        wanted.dedup();
+        let items = document_items(source)?;
+        let mut changes = Vec::new();
+        for item in items
+            .iter()
+            .filter(|item| item.kind.as_deref() == Some("sheet"))
+        {
+            let (mut replacement, kept) = if exact {
+                remove_instance_paths(item.source, "sheet", project_name, &wanted)?
+            } else {
+                let recorded = symbol_instance_paths(&parse_sexp(item.source)?, project_name);
+                (item.source.to_owned(), recorded)
+            };
+            for path in wanted.iter().filter(|path| !kept.contains(path)) {
+                let page = format!("(page \"{next_page}\")");
+                replacement =
+                    insert_instance_path(&replacement, "sheet", project_name, path, &[page])?;
+                *next_page += 1;
+            }
+            if replacement == item.source {
+                continue;
+            }
+            let id = item.id.clone().ok_or_else(|| {
+                SexpError::MissingNode("sheet symbol UUID for page patch".to_owned())
+            })?;
+            changes.push(ItemChange {
+                id,
+                before: Some(item.source.to_owned()),
+                after: Some(replacement),
+                anchor: ItemAnchor::EndOfDocument,
+            });
+        }
+        if changes.is_empty() {
+            return Ok(None);
+        }
+        Self::from_changes(source, label, changes).map(Some)
     }
 
     /// Replace each placed symbol for which `patch` returns new source, given
@@ -1002,22 +1060,23 @@ fn symbol_instance_paths(node: &SexpNode, project_name: &str) -> Vec<String> {
 /// Remove each `project_name` path of `symbol` that is not in `keep`, or that
 /// repeats one already kept, line and all. Returns the edited symbol and the
 /// paths it still records.
-fn remove_symbol_instance_paths(
-    symbol: &str,
+fn remove_instance_paths(
+    item: &str,
+    kind: &str,
     project_name: &str,
     keep: &[String],
 ) -> Result<(String, Vec<String>), SexpError> {
     let mut kept = Vec::new();
     let mut edits = Vec::new();
-    let Some((instances_start, instances_end)) = find_direct_child_blocks(symbol, "symbol")
+    let Some((instances_start, instances_end)) = find_direct_child_blocks(item, kind)
         .into_iter()
         .find(|(start, end)| {
-            parse_sexp(&symbol[*start..*end]).is_ok_and(|node| node.head() == Some("instances"))
+            parse_sexp(&item[*start..*end]).is_ok_and(|node| node.head() == Some("instances"))
         })
     else {
-        return Ok((symbol.to_owned(), kept));
+        return Ok((item.to_owned(), kept));
     };
-    let instances = &symbol[instances_start..instances_end];
+    let instances = &item[instances_start..instances_end];
     for (project_start, project_end) in find_direct_child_blocks(instances, "instances") {
         let project = &instances[project_start..project_end];
         let project_node = parse_sexp(project)?;
@@ -1034,17 +1093,17 @@ fn remove_symbol_instance_paths(
             let path = path_node
                 .get(1)
                 .and_then(SexpNode::as_str)
-                .ok_or_else(|| SexpError::MissingNode("symbol instance path string".to_owned()))?;
+                .ok_or_else(|| SexpError::MissingNode("instance path string".to_owned()))?;
             if keep.iter().any(|wanted| wanted == path) && !kept.iter().any(|seen| seen == path) {
                 kept.push(path.to_owned());
                 continue;
             }
             let offset = instances_start + project_start;
-            let (start, end) = deletion_span(symbol, offset + path_start, offset + path_end);
+            let (start, end) = deletion_span(item, offset + path_start, offset + path_end);
             edits.push(SexpEdit::delete(start, end));
         }
     }
-    Ok((apply_edits(symbol.to_owned(), edits), kept))
+    Ok((apply_edits(item.to_owned(), edits), kept))
 }
 
 fn symbol_property<'a>(node: &'a SexpNode, name: &str) -> Option<&'a str> {
@@ -1062,19 +1121,39 @@ fn insert_symbol_instance_path(
     reference: &str,
     unit: u32,
 ) -> Result<String, SexpError> {
-    let direct = find_direct_child_blocks(symbol, "symbol");
+    let fields = [
+        format!("(reference \"{}\")", escape_quoted(reference)),
+        format!("(unit {unit})"),
+    ];
+    insert_instance_path(symbol, "symbol", project_name, path, &fields)
+}
+
+/// Add one hierarchy path to an item's instances, holding `fields`.
+fn insert_instance_path(
+    item: &str,
+    kind: &str,
+    project_name: &str,
+    path: &str,
+    fields: &[String],
+) -> Result<String, SexpError> {
+    let direct = find_direct_child_blocks(item, kind);
     let instances = direct.iter().find_map(|(start, end)| {
-        parse_sexp(&symbol[*start..*end])
+        parse_sexp(&item[*start..*end])
             .ok()
             .filter(|node| node.head() == Some("instances"))
             .map(|_| (*start, *end))
     });
     let project_name_escaped = escape_quoted(project_name);
     let path_escaped = escape_quoted(path);
-    let reference_escaped = escape_quoted(reference);
+    let fields_at = |indent: &str| -> String {
+        fields
+            .iter()
+            .map(|field| format!("{indent}{field}\n"))
+            .collect()
+    };
 
     if let Some((instances_start, instances_end)) = instances {
-        let instances_source = &symbol[instances_start..instances_end];
+        let instances_source = &item[instances_start..instances_end];
         let projects = find_direct_child_blocks(instances_source, "instances");
         if let Some((project_start, project_end)) = projects.iter().find_map(|(start, end)| {
             let node = parse_sexp(&instances_source[*start..*end]).ok()?;
@@ -1087,13 +1166,12 @@ fn insert_symbol_instance_path(
             let closing_indent = closing_indent(project_source, closing)?;
             let unit_indent = indentation_unit(closing_indent);
             let path_indent = format!("{closing_indent}{unit_indent}");
-            let field_indent = format!("{path_indent}{unit_indent}");
+            let fields = fields_at(&format!("{path_indent}{unit_indent}"));
             let prefix = insertion_prefix(project_source, closing);
-            let insertion = format!(
-                "{prefix}{path_indent}(path \"{path_escaped}\"\n{field_indent}(reference \"{reference_escaped}\")\n{field_indent}(unit {unit})\n{path_indent})\n"
-            );
+            let insertion =
+                format!("{prefix}{path_indent}(path \"{path_escaped}\"\n{fields}{path_indent})\n");
             return Ok(apply_edits(
-                symbol.to_owned(),
+                item.to_owned(),
                 vec![SexpEdit::insert(
                     instances_start + project_start + closing,
                     insertion,
@@ -1106,33 +1184,33 @@ fn insert_symbol_instance_path(
         let unit_indent = indentation_unit(closing_indent);
         let project_indent = format!("{closing_indent}{unit_indent}");
         let path_indent = format!("{project_indent}{unit_indent}");
-        let field_indent = format!("{path_indent}{unit_indent}");
+        let fields = fields_at(&format!("{path_indent}{unit_indent}"));
         let prefix = insertion_prefix(instances_source, closing);
         let insertion = format!(
-            "{prefix}{project_indent}(project \"{project_name_escaped}\"\n{path_indent}(path \"{path_escaped}\"\n{field_indent}(reference \"{reference_escaped}\")\n{field_indent}(unit {unit})\n{path_indent})\n{project_indent})\n"
+            "{prefix}{project_indent}(project \"{project_name_escaped}\"\n{path_indent}(path \"{path_escaped}\"\n{fields}{path_indent})\n{project_indent})\n"
         );
         return Ok(apply_edits(
-            symbol.to_owned(),
+            item.to_owned(),
             vec![SexpEdit::insert(instances_start + closing, insertion)],
         ));
     }
 
-    let closing = closing_line_start(symbol)?;
-    let closing_indent = closing_indent(symbol, closing)?;
+    let closing = closing_line_start(item)?;
+    let closing_indent = closing_indent(item, closing)?;
     let unit_indent = indentation_unit(closing_indent);
     let instances_indent = direct
         .first()
-        .map(|(start, _)| line_indent(symbol, *start))
+        .map(|(start, _)| line_indent(item, *start))
         .unwrap_or_else(|| format!("{closing_indent}{unit_indent}"));
     let project_indent = format!("{instances_indent}{unit_indent}");
     let path_indent = format!("{project_indent}{unit_indent}");
-    let field_indent = format!("{path_indent}{unit_indent}");
-    let prefix = insertion_prefix(symbol, closing);
+    let fields = fields_at(&format!("{path_indent}{unit_indent}"));
+    let prefix = insertion_prefix(item, closing);
     let insertion = format!(
-        "{prefix}{instances_indent}(instances\n{project_indent}(project \"{project_name_escaped}\"\n{path_indent}(path \"{path_escaped}\"\n{field_indent}(reference \"{reference_escaped}\")\n{field_indent}(unit {unit})\n{path_indent})\n{project_indent})\n{instances_indent})\n"
+        "{prefix}{instances_indent}(instances\n{project_indent}(project \"{project_name_escaped}\"\n{path_indent}(path \"{path_escaped}\"\n{fields}{path_indent})\n{project_indent})\n{instances_indent})\n"
     );
     Ok(apply_edits(
-        symbol.to_owned(),
+        item.to_owned(),
         vec![SexpEdit::insert(closing, insertion)],
     ))
 }
@@ -1558,6 +1636,43 @@ mod tests {
         )
         .expect("idempotence check succeeds")
         .is_none());
+    }
+
+    /// Laid out as KiCad 10 saves a sheet symbol.
+    #[test]
+    fn sheet_pages_follow_the_paths_of_their_document() {
+        let source = concat!(
+            "(kicad_sch\n\t(sheet\n\t\t(uuid \"s1\")\n\t\t(instances\n",
+            "\t\t\t(project \"demo\"\n",
+            "\t\t\t\t(path \"/r/a\"\n\t\t\t\t\t(page \"3\")\n\t\t\t\t)\n",
+            "\t\t\t\t(path \"/r/gone\"\n\t\t\t\t\t(page \"4\")\n\t\t\t\t)\n",
+            "\t\t\t)\n",
+            "\t\t\t(project \"else\"\n",
+            "\t\t\t\t(path \"/x\"\n\t\t\t\t\t(page \"9\")\n\t\t\t\t)\n",
+            "\t\t\t)\n\t\t)\n\t)\n)\n"
+        );
+        let gone = "\t\t\t\t(path \"/r/gone\"\n\t\t\t\t\t(page \"4\")\n\t\t\t\t)\n";
+        let new = "\t\t\t\t(path \"/r/b\"\n\t\t\t\t\t(page \"7\")\n\t\t\t\t)\n";
+        let paths = ["/r/b".to_owned(), "/r/a".to_owned()];
+        for (exact, expected) in [
+            (true, source.replace(gone, new)),
+            (false, source.replace(gone, &format!("{gone}{new}"))),
+        ] {
+            let mut next = 7;
+            let command = SchematicCommand::set_sheet_page_paths(
+                source, "demo", &paths, exact, &mut next, "Pages",
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(next, 8);
+            let after = command.changes[0].after.clone().unwrap();
+            assert!(expected.contains(&after), "{after}");
+            assert!(SchematicCommand::set_sheet_page_paths(
+                &expected, "demo", &paths, exact, &mut next, "Pages"
+            )
+            .unwrap()
+            .is_none());
+        }
     }
 
     #[test]

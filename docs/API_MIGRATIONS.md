@@ -85,6 +85,15 @@ another project name are kept.
   folder that no project places is refused as `conflict`, because a sheet
   added inside it would be keyed to no real hierarchy. Each refusal comes
   before anything is written (#478).
+- `edit_sheet` with a `new_file` moves the instance paths too: the symbols below
+  the old file lose this sheet's paths, if other sheets still place it, and
+  those below the new file gain them. It adds `patched_symbol_instances`, and
+  `instances_not_updated` with the reason when the paths could not be worked out.
+- Sheets nested in a placed file get a page entry for each place, with a page
+  number no other sheet uses.
+- `edit_sheet`, `get_sheet_hierarchy` and `renumber_sheet_pages` default
+  `project_name` to the owning project's name. `renumber_sheet_pages` refuses a
+  sheet that is not a root (`invalid_argument` on `schematic`).
 - Only a project root receives the `sheet_instances` footer. A nested parent
   no longer gets the root's page-1 entry written into it.
 
