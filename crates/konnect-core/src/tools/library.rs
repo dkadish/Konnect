@@ -85,6 +85,23 @@ fn pin_item_schema(type_desc: &str, require_xy: bool) -> serde_json::Value {
     })
 }
 
+fn unregister_library_schema() -> serde_json::Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "nickname": { "type": "string", "description": "Library nickname to remove" },
+            "scope": {
+                "type": "string",
+                "enum": ["global", "project"],
+                "description": "Table to remove the entry from",
+                "default": "project"
+            },
+            "project": { "type": "string", "description": "Path to the .kicad_pro file, or to the project directory that holds it. Required for project scope; with global scope it is optional and names the project to check for remaining uses." }
+        },
+        "required": ["nickname"]
+    })
+}
+
 pub fn tools() -> Vec<ToolDef> {
     let mut tools = vec![
         tool!(
@@ -202,6 +219,15 @@ pub fn tools() -> Vec<ToolDef> {
                 "required": ["library_path", "nickname"]
             }),
             |args, ctx| async move { handle_register_footprint_library(args, ctx).await }
+        ),
+        tool!(
+            "unregister_footprint_library",
+            "Remove one footprint library entry, by nickname, from the KiCad global or project \
+             library table. The library itself is not deleted and every other entry is left as it \
+             was. `in_use` reports whether saved project files still refer to the nickname; this \
+             does not block the removal.",
+            unregister_library_schema(),
+            |args, ctx| async move { handle_unregister_footprint_library(args, ctx).await }
         ),
         tool!(
             "list_footprint_libraries",
@@ -334,6 +360,15 @@ pub fn tools() -> Vec<ToolDef> {
                 "required": ["library_path", "nickname"]
             }),
             |args, ctx| async move { handle_register_symbol_library(args, ctx).await }
+        ),
+        tool!(
+            "unregister_symbol_library",
+            "Remove one symbol library entry, by nickname, from the KiCad global or project \
+             library table. The library itself is not deleted and every other entry is left as it \
+             was. `in_use` reports whether saved project files still refer to the nickname; this \
+             does not block the removal.",
+            unregister_library_schema(),
+            |args, ctx| async move { handle_unregister_symbol_library(args, ctx).await }
         ),
         tool!(
             "list_symbol_libraries",
@@ -2226,6 +2261,303 @@ async fn handle_register_symbol_library(
         }))
         .unwrap(),
     ))
+}
+
+/// The two kinds of library table, for the `unregister_*` tools.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LibraryKind {
+    Symbol,
+    Footprint,
+}
+
+impl LibraryKind {
+    fn table_filename(self) -> &'static str {
+        match self {
+            Self::Symbol => "sym-lib-table",
+            Self::Footprint => "fp-lib-table",
+        }
+    }
+}
+
+async fn handle_unregister_symbol_library(
+    args: &serde_json::Value,
+    _ctx: &ToolContext,
+) -> anyhow::Result<CallToolResult> {
+    unregister_library(args, LibraryKind::Symbol, global_sym_lib_table())
+}
+
+async fn handle_unregister_footprint_library(
+    args: &serde_json::Value,
+    _ctx: &ToolContext,
+) -> anyhow::Result<CallToolResult> {
+    unregister_library(args, LibraryKind::Footprint, global_fp_lib_table())
+}
+
+fn unregister_library(
+    args: &serde_json::Value,
+    kind: LibraryKind,
+    global_table: PathBuf,
+) -> anyhow::Result<CallToolResult> {
+    let nickname = match require_str(args, "nickname") {
+        Ok(v) => v,
+        Err(e) => return Ok(e),
+    };
+    let is_global = match &args["scope"] {
+        serde_json::Value::Null => false,
+        scope => match scope.as_str() {
+            Some("project") => false,
+            Some("global") => true,
+            _ => {
+                return Ok(invalid_library_argument(
+                    "scope",
+                    "must be 'global' or 'project'",
+                ))
+            }
+        },
+    };
+    let project_dir = match &args["project"] {
+        serde_json::Value::Null => None,
+        project => match project.as_str().map(project_table_dir) {
+            Some(Ok(dir)) => Some(dir),
+            Some(Err(e)) => return Ok(e),
+            None => return Ok(invalid_library_argument("project", "must be a string")),
+        },
+    };
+    let table_path = match (is_global, &project_dir) {
+        (true, _) => global_table,
+        (false, Some(dir)) => dir.join(kind.table_filename()),
+        (false, None) => {
+            return Ok(invalid_library_argument(
+                "project",
+                "required for project scope: the path to the .kicad_pro file",
+            ))
+        }
+    };
+
+    if !table_path.is_file() {
+        return Ok(invalid_library_argument(
+            "nickname",
+            format!(
+                "library '{nickname}' is not registered: there is no table at {}",
+                table_path.display()
+            ),
+        ));
+    }
+    let content = read_consistent(&table_path)?;
+    let (start, end, entry) =
+        match find_lib_table_entry(&content, table_root_element(&table_path), nickname) {
+            Ok(Some(found)) => found,
+            Ok(None) => {
+                let is_nested = read_flat_lib_table(&table_path)
+                    .iter()
+                    .any(|lib| lib["nickname"].as_str() == Some(nickname));
+                let hint = if is_nested {
+                    "; it comes from another table that this one includes, which is not changed"
+                } else {
+                    ""
+                };
+                return Ok(invalid_library_argument(
+                    "nickname",
+                    format!(
+                        "library '{nickname}' is not an entry of {}{hint}",
+                        table_path.display()
+                    ),
+                ));
+            }
+            Err(error) => return Ok(invalid_library_argument(&error.field, error.reason)),
+        };
+
+    // Looked up before the write, so nothing can fail after it.
+    let uses = project_dir
+        .as_deref()
+        .map(|dir| find_library_uses(dir, kind, nickname))
+        .unwrap_or_default();
+
+    let new_content = apply_edits(content.clone(), vec![SexpEdit::delete(start, end)]);
+    write_atomic_if_unchanged(&table_path, &content, &new_content)?;
+
+    Ok(CallToolResult::json(&json!({
+        "success": true,
+        "state": "removed",
+        "nickname": nickname,
+        "scope": if is_global { "global" } else { "project" },
+        "table": table_path.display().to_string(),
+        "removed_entry": {
+            "type": entry.find_str("type"),
+            "uri": entry.find_str("uri"),
+            "options": entry.find_str("options"),
+            "description": entry.find_str("descr")
+        },
+        "in_use": uses.in_use(),
+        "used_by": uses.used_by,
+        "checked_files": uses.checked_files,
+        "unchecked_files": uses.unchecked_files
+    })))
+}
+
+/// The table entry named `nickname`, with the byte range to delete: its whole
+/// line when it has one to itself, so no blank line is left behind.
+fn find_lib_table_entry(
+    content: &str,
+    expected_root: &str,
+    nickname: &str,
+) -> Result<Option<(usize, usize, SexpNode)>, LibTableRegistrationError> {
+    let table_error = |reason: String| LibTableRegistrationError {
+        field: "table".to_string(),
+        reason,
+    };
+    let root = parse_sexp(content)
+        .map_err(|error| table_error(format!("invalid library table S-expression: {error}")))?;
+    if root.head() != Some(expected_root) {
+        return Err(table_error(format!("root must be {expected_root}")));
+    }
+
+    let mut found = None;
+    for (start, end) in find_direct_child_blocks(content, expected_root) {
+        let entry = parse_sexp(&content[start..end])
+            .map_err(|_| table_error("contains a malformed direct child".to_string()))?;
+        if entry.head() != Some("lib") || entry.find_str("name") != Some(nickname) {
+            continue;
+        }
+        if found.is_some() {
+            return Err(LibTableRegistrationError {
+                field: "nickname".to_string(),
+                reason: format!("library table contains duplicate nickname '{nickname}'"),
+            });
+        }
+        found = Some((start, end, entry));
+    }
+
+    Ok(found.map(|(start, end, entry)| {
+        let line_start = content[..start].rfind('\n').map_or(0, |i| i + 1);
+        let line_end = content[end..].find('\n').map(|i| end + i + 1);
+        match line_end {
+            Some(line_end)
+                if content[line_start..start].trim().is_empty()
+                    && content[end..line_end].trim().is_empty() =>
+            {
+                (line_start, line_end, entry)
+            }
+            _ => (start, end, entry),
+        }
+    }))
+}
+
+/// Where the saved files of a project refer to a library nickname.
+#[derive(Default)]
+struct LibraryUses {
+    used_by: Vec<serde_json::Value>,
+    checked_files: Vec<String>,
+    unchecked_files: Vec<serde_json::Value>,
+}
+
+impl LibraryUses {
+    /// `None` when no use was found but not everything could be checked.
+    fn in_use(&self) -> Option<bool> {
+        if !self.used_by.is_empty() {
+            Some(true)
+        } else if self.checked_files.is_empty() || !self.unchecked_files.is_empty() {
+            None
+        } else {
+            Some(false)
+        }
+    }
+}
+
+/// Look for `nickname` in the schematics and boards of the project in `dir`,
+/// following hierarchical sheets into other directories.
+///
+/// A symbol library is used by placed symbols. A footprint library is used by
+/// placed footprints and by the Footprint field of placed symbols.
+fn find_library_uses(dir: &Path, kind: LibraryKind, nickname: &str) -> LibraryUses {
+    let mut uses = LibraryUses::default();
+    let mut pending = Vec::new();
+    match std::fs::read_dir(dir) {
+        Ok(entries) => {
+            for path in entries.flatten().map(|entry| entry.path()) {
+                let extension = path.extension().and_then(|extension| extension.to_str());
+                let is_autosave = path
+                    .file_name()
+                    .is_some_and(|name| name.to_string_lossy().starts_with("_autosave-"));
+                let is_relevant = extension == Some("kicad_sch")
+                    || (extension == Some("kicad_pcb") && kind == LibraryKind::Footprint);
+                if is_relevant && !is_autosave {
+                    pending.push(path);
+                }
+            }
+        }
+        Err(error) => uses.unchecked_files.push(json!({
+            "file": dir.display().to_string(),
+            "reason": error.to_string()
+        })),
+    }
+    pending.sort();
+    pending.reverse();
+
+    let is_from_library = |lib_id: Option<&str>| {
+        lib_id
+            .and_then(|lib_id| lib_id.split_once(':'))
+            .is_some_and(|(library, _)| library == nickname)
+    };
+    let property = |node: &SexpNode, name: &str| {
+        node.find_all("property")
+            .into_iter()
+            .find(|property| property.get(1).and_then(SexpNode::as_str) == Some(name))
+            .and_then(|property| property.get(2)?.as_str().map(str::to_string))
+    };
+
+    let mut seen = std::collections::HashSet::new();
+    while let Some(path) = pending.pop() {
+        if !seen.insert(std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone())) {
+            continue;
+        }
+        let file = path.display().to_string();
+        let parsed = std::fs::read_to_string(&path)
+            .map_err(|error| error.to_string())
+            .and_then(|content| parse_sexp(&content).map_err(|error| error.to_string()));
+        let root = match parsed {
+            Ok(root) if matches!(root.head(), Some("kicad_sch" | "kicad_pcb")) => root,
+            Ok(_) => {
+                uses.unchecked_files
+                    .push(json!({ "file": file, "reason": "not a KiCad schematic or board" }));
+                continue;
+            }
+            Err(reason) => {
+                uses.unchecked_files
+                    .push(json!({ "file": file, "reason": reason }));
+                continue;
+            }
+        };
+
+        let count = if root.head() == Some("kicad_pcb") {
+            root.find_all("footprint")
+                .into_iter()
+                .filter(|node| is_from_library(node.get(1).and_then(SexpNode::as_str)))
+                .count()
+        } else {
+            for sheet in root.find_all("sheet") {
+                // KiCad 6 wrote the name with a space.
+                let child = property(sheet, "Sheetfile").or_else(|| property(sheet, "Sheet file"));
+                if let Some(child) = child {
+                    pending.push(path.with_file_name(child));
+                }
+            }
+            root.find_all("symbol")
+                .into_iter()
+                .filter(|symbol| match kind {
+                    LibraryKind::Symbol => is_from_library(symbol.find_str("lib_id")),
+                    LibraryKind::Footprint => {
+                        is_from_library(property(symbol, "Footprint").as_deref())
+                    }
+                })
+                .count()
+        };
+        if count > 0 {
+            uses.used_by.push(json!({ "file": file, "count": count }));
+        }
+        uses.checked_files.push(file);
+    }
+    uses
 }
 
 async fn handle_list_symbol_libraries(
@@ -6087,6 +6419,227 @@ mod tests {
             .expect_err("a stale expected table must conflict");
         assert!(matches!(error, konnect_sexp::SexpError::Conflict { .. }));
         assert_eq!(std::fs::read_to_string(table).unwrap(), newer);
+    }
+
+    // ── unregister_*_library ────────────────────────────────────────────────
+
+    /// A project directory whose two tables hold three libraries each, CRLF
+    /// and in the compact `(name …)(type …)` spelling KiCad also writes.
+    fn project_with_library_tables() -> tempfile::TempDir {
+        let tmp = tempfile::tempdir().unwrap();
+        for (file, root, ext) in [
+            ("sym-lib-table", "sym_lib_table", "kicad_sym"),
+            ("fp-lib-table", "fp_lib_table", "pretty"),
+        ] {
+            let table = format!(
+                "({root}\r\n\t(version 7)\r\n\
+                 \t(lib (name \"First\")(type \"KiCad\")(uri \"${{KIPRJMOD}}/First.{ext}\")(options \"\")(descr \"a (lib (name \\\"Old\\\")) note\"))\r\n\
+                 \t(lib (name \"Old\") (type \"KiCad\") (uri \"/gone/Old.{ext}\") (options \"\") (descr \"stale\") (hidden))\r\n\
+                 \t(lib (name \"Last\")(type \"KiCad\")(uri \"${{KIPRJMOD}}/Last.{ext}\")(options \"\")(descr \"\"))\r\n)\r\n"
+            );
+            std::fs::write(tmp.path().join(file), table).unwrap();
+        }
+        tmp
+    }
+
+    async fn unregister(kind: LibraryKind, args: serde_json::Value) -> (serde_json::Value, bool) {
+        let result = match kind {
+            LibraryKind::Symbol => handle_unregister_symbol_library(&args, &test_ctx()).await,
+            LibraryKind::Footprint => handle_unregister_footprint_library(&args, &test_ctx()).await,
+        }
+        .unwrap();
+        let text = result_text(&result);
+        let output = serde_json::from_str(&text).unwrap_or_else(|_| json!(text));
+        (output, result.is_error)
+    }
+
+    #[tokio::test]
+    async fn unregister_library_removes_one_entry_and_no_other_byte() {
+        for kind in [LibraryKind::Symbol, LibraryKind::Footprint] {
+            let tmp = project_with_library_tables();
+            let table = tmp.path().join(kind.table_filename());
+            let before = std::fs::read_to_string(&table).unwrap();
+
+            let (output, is_error) =
+                unregister(kind, json!({"nickname": "Old", "project": tmp.path()})).await;
+
+            assert!(!is_error, "{output}");
+            assert_eq!(output["state"], "removed");
+            assert_eq!(output["removed_entry"]["description"], "stale");
+            let expected: String = before
+                .split_inclusive('\n')
+                .filter(|line| !line.contains("/gone/"))
+                .collect();
+            assert_eq!(std::fs::read_to_string(&table).unwrap(), expected);
+            // No schematic or board to look in, so no claim about use.
+            assert_eq!(output["in_use"], serde_json::Value::Null);
+        }
+    }
+
+    #[test]
+    fn removing_an_entry_that_shares_its_line_keeps_the_rest_of_the_line() {
+        let table = "(fp_lib_table (lib (name \"A\")) (lib (name \"B\")))";
+        let (start, end, _) = find_lib_table_entry(table, "fp_lib_table", "B")
+            .unwrap()
+            .unwrap();
+        assert_eq!(&table[start..end], "(lib (name \"B\"))");
+    }
+
+    #[tokio::test]
+    async fn unregister_library_refuses_without_changing_the_table() {
+        let tmp = project_with_library_tables();
+        let table = tmp.path().join("sym-lib-table");
+        let before = std::fs::read_to_string(&table).unwrap();
+        let project = tmp.path();
+        for (args, field, needle) in [
+            (
+                json!({"nickname": "Nope", "project": project}),
+                "nickname",
+                "is not an entry of",
+            ),
+            // Nicknames are case-sensitive.
+            (
+                json!({"nickname": "old", "project": project}),
+                "nickname",
+                "is not an entry of",
+            ),
+            (json!({"project": project}), "nickname", "missing"),
+            (
+                json!({"nickname": "Old"}),
+                "project",
+                "required for project scope",
+            ),
+            (
+                json!({"nickname": "Old", "scope": "both", "project": project}),
+                "scope",
+                "global",
+            ),
+        ] {
+            let (output, is_error) = unregister(LibraryKind::Symbol, args.clone()).await;
+            assert!(is_error, "{args}: {output}");
+            assert_eq!(output["error"]["field"], field, "{args}: {output}");
+            assert!(output.to_string().contains(needle), "{args}: {output}");
+            assert_eq!(std::fs::read_to_string(&table).unwrap(), before, "{args}");
+        }
+
+        let duplicated = before.replace("\"Last\"", "\"Old\"");
+        std::fs::write(&table, &duplicated).unwrap();
+        let (output, is_error) = unregister(
+            LibraryKind::Symbol,
+            json!({"nickname": "Old", "project": project}),
+        )
+        .await;
+        assert!(is_error);
+        assert!(
+            output.to_string().contains("duplicate nickname"),
+            "{output}"
+        );
+        assert_eq!(std::fs::read_to_string(&table).unwrap(), duplicated);
+
+        std::fs::remove_file(&table).unwrap();
+        let (output, is_error) = unregister(
+            LibraryKind::Symbol,
+            json!({"nickname": "Old", "project": project}),
+        )
+        .await;
+        assert!(is_error);
+        assert!(output.to_string().contains("there is no table"), "{output}");
+        assert!(!table.exists(), "a refusal must not create a table");
+    }
+
+    #[tokio::test]
+    async fn unregister_library_reports_remaining_uses_in_the_whole_project() {
+        // The child sheet is in a subdirectory that only the hierarchy leads to.
+        let child = "(kicad_sch\n\t(version 20250610)\n\t(symbol\n\t\t(lib_id \"Old:R\")\n\t\t(property \"Footprint\" \"Old:R_0603\"\n\t\t\t(at 0 0 0)\n\t\t)\n\t)\n)\n";
+        let root = "(kicad_sch\n\t(version 20250610)\n\t(symbol\n\t\t(lib_id \"Older:R\")\n\t\t(property \"Value\" \"Old:R\")\n\t)\n\t(sheet\n\t\t(property \"Sheetname\" \"Child\")\n\t\t(property \"Sheetfile\" \"sheets/child.kicad_sch\")\n\t)\n)\n";
+        let board = "(kicad_pcb\n\t(version 20260206)\n\t(footprint \"Old:R_0603\"\n\t\t(layer \"F.Cu\")\n\t)\n\t(footprint \"Last:C\")\n)\n";
+        for (kind, users) in [
+            (LibraryKind::Symbol, vec!["child.kicad_sch"]),
+            (
+                LibraryKind::Footprint,
+                vec!["main.kicad_pcb", "child.kicad_sch"],
+            ),
+        ] {
+            let tmp = project_with_library_tables();
+            let project = tmp.path().join("main.kicad_pro");
+            std::fs::create_dir(tmp.path().join("sheets")).unwrap();
+            std::fs::write(&project, "{}").unwrap();
+            std::fs::write(tmp.path().join("main.kicad_sch"), root).unwrap();
+            std::fs::write(tmp.path().join("main.kicad_pcb"), board).unwrap();
+            let child_path = tmp.path().join("sheets/child.kicad_sch");
+            std::fs::write(&child_path, child).unwrap();
+
+            let (output, is_error) =
+                unregister(kind, json!({"nickname": "Old", "project": project})).await;
+            assert!(!is_error, "{output}");
+            assert_eq!(output["in_use"], true, "{output}");
+            let used_by: Vec<_> = output["used_by"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|used| {
+                    assert_eq!(used["count"], 1);
+                    let file = Path::new(used["file"].as_str().unwrap());
+                    file.file_name().unwrap().to_str().unwrap().to_string()
+                })
+                .collect();
+            assert_eq!(used_by, users);
+
+            let (output, _) =
+                unregister(kind, json!({"nickname": "First", "project": project})).await;
+            assert_eq!(output["in_use"], false, "{output}");
+
+            // An unreadable sheet leaves the question open, not answered "no".
+            std::fs::remove_file(&child_path).unwrap();
+            let (output, is_error) =
+                unregister(kind, json!({"nickname": "Last", "project": project})).await;
+            assert!(!is_error, "{output}");
+            assert_eq!(output["unchecked_files"].as_array().unwrap().len(), 1);
+            let expected = match kind {
+                LibraryKind::Symbol => serde_json::Value::Null,
+                // The board still answers it.
+                LibraryKind::Footprint => json!(true),
+            };
+            assert_eq!(output["in_use"], expected, "{output}");
+        }
+    }
+
+    #[test]
+    fn unregister_library_global_scope_edits_only_the_global_table() {
+        let global = project_with_library_tables();
+        let project = project_with_library_tables();
+        let read = |dir: &tempfile::TempDir| {
+            std::fs::read_to_string(dir.path().join("fp-lib-table")).unwrap()
+        };
+        let before = read(&project);
+        let global_table = global.path().join("fp-lib-table");
+
+        let result = unregister_library(
+            &json!({"nickname": "Old", "scope": "global", "project": project.path()}),
+            LibraryKind::Footprint,
+            global_table.clone(),
+        )
+        .unwrap();
+        assert!(!result.is_error, "{result:?}");
+        assert!(!read(&global).contains("/gone/"));
+        assert_eq!(read(&project), before);
+
+        // An entry of an included table is listed, but is not this table's.
+        let nested = format!(
+            "(fp_lib_table\n\t(version 7)\n\t(lib (name \"KiCad\") (type \"Table\") (uri \"{}\") (options \"\") (descr \"\"))\n)\n",
+            portable_uri(&project.path().join("fp-lib-table"))
+        );
+        std::fs::write(&global_table, &nested).unwrap();
+        let result = unregister_library(
+            &json!({"nickname": "Old", "scope": "global"}),
+            LibraryKind::Footprint,
+            global_table,
+        )
+        .unwrap();
+        assert!(result.is_error);
+        assert!(result_text(&result).contains("another table that this one includes"));
+        assert_eq!(read(&global), nested);
+        assert_eq!(read(&project), before);
     }
 
     const DUPLICATE_PAD_FOOTPRINT: &str = r#"(footprint "DualSocket"
