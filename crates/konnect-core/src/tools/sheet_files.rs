@@ -23,15 +23,29 @@ use std::path::{Component, Path, PathBuf};
 
 // ─── Hierarchy ───────────────────────────────────────────────────────────────
 
+/// One sheet symbol: the parent sheet that holds it and the file it places.
+#[derive(Debug, Clone)]
+pub(crate) struct SheetUse {
+    pub parent: PathBuf,
+    /// The `Sheetfile` text as saved.
+    pub file: String,
+    /// The file that text names, whether or not it exists.
+    pub child: PathBuf,
+    /// Byte range of the quoted `Sheetfile` text in the parent.
+    span: (usize, usize),
+}
+
 /// Every sheet file reachable from a project's root sheets, as read once.
 #[derive(Debug, Default)]
 pub(crate) struct SheetHierarchy {
     pub roots: Vec<PathBuf>,
     /// Each existing sheet file with the text that was read.
     pub files: BTreeMap<PathBuf, String>,
+    /// One entry per sheet symbol; a file placed twice has two.
+    pub uses: Vec<SheetUse>,
     /// Sheet symbol UUID chain (`/a/b`, as a footprint's `path` spells it
-    /// before the symbol's own UUID) to the file it leads to.
-    pub placements: BTreeMap<String, PathBuf>,
+    /// before the symbol's own UUID) to an index into `uses`.
+    pub placements: BTreeMap<String, usize>,
     /// Files a sheet symbol names that are not on disk.
     pub missing: Vec<PathBuf>,
 }
@@ -48,7 +62,7 @@ impl SheetHierarchy {
             roots: root_sheets(project_file)?,
             ..Self::default()
         };
-        let mut symbols: BTreeMap<PathBuf, Vec<(String, PathBuf)>> = BTreeMap::new();
+        let mut symbols: BTreeMap<PathBuf, Vec<(String, usize)>> = BTreeMap::new();
         let mut queue: VecDeque<PathBuf> = hierarchy.roots.iter().cloned().collect();
         while let Some(path) = queue.pop_front() {
             if hierarchy.files.contains_key(&path) || hierarchy.missing.contains(&path) {
@@ -70,10 +84,16 @@ impl SheetHierarchy {
             })?;
             let folder = path.parent().unwrap_or_else(|| Path::new("."));
             let entries = symbols.entry(path.clone()).or_default();
-            for (uuid, file) in placed {
+            for SheetSymbol { uuid, file, span } in placed {
                 let child = resolve(&folder.join(&file));
                 queue.push_back(child.clone());
-                entries.push((uuid, child));
+                entries.push((uuid, hierarchy.uses.len()));
+                hierarchy.uses.push(SheetUse {
+                    parent: path.clone(),
+                    file,
+                    child,
+                    span,
+                });
             }
             hierarchy.files.insert(path, source);
         }
@@ -87,19 +107,31 @@ impl SheetHierarchy {
         &mut self,
         file: &Path,
         chain: &str,
-        symbols: &BTreeMap<PathBuf, Vec<(String, PathBuf)>>,
+        symbols: &BTreeMap<PathBuf, Vec<(String, usize)>>,
         ancestors: &mut Vec<PathBuf>,
     ) {
         if ancestors.len() > MAX_HIERARCHY_DEPTH || ancestors.iter().any(|seen| seen == file) {
             return;
         }
         ancestors.push(file.to_path_buf());
-        for (uuid, child) in symbols.get(file).into_iter().flatten() {
+        for (uuid, index) in symbols.get(file).into_iter().flatten() {
             let chain = format!("{chain}/{uuid}");
-            self.placements.insert(chain.clone(), child.clone());
-            self.place(child, &chain, symbols, ancestors);
+            let child = self.uses[*index].child.clone();
+            self.placements.insert(chain.clone(), *index);
+            self.place(&child, &chain, symbols, ancestors);
         }
         ancestors.pop();
+    }
+
+    /// `parent`'s text with the given uses naming new files.
+    pub fn with_sheetfiles(&self, parent: &Path, renamed: &BTreeMap<usize, String>) -> String {
+        let edits = renamed
+            .iter()
+            .map(|(index, file)| (&self.uses[*index], file))
+            .filter(|(sheet, _)| sheet.parent == parent)
+            .map(|(sheet, file)| SexpEdit::replace(sheet.span.0, sheet.span.1, quoted(file)))
+            .collect();
+        apply_edits(self.files[parent].clone(), edits)
     }
 }
 
@@ -131,8 +163,16 @@ fn root_sheets(project_file: &Path) -> anyhow::Result<Vec<PathBuf>> {
     Ok(roots)
 }
 
-/// Each sheet symbol in a schematic: UUID and `Sheetfile` text. `None` when the document does not parse.
-fn sheet_symbols(source: &str) -> Option<Vec<(String, String)>> {
+/// A sheet symbol as its own schematic saves it.
+struct SheetSymbol {
+    uuid: String,
+    file: String,
+    /// Byte range of the quoted `Sheetfile` text.
+    span: (usize, usize),
+}
+
+/// Each sheet symbol in a schematic. `None` when the document does not parse.
+fn sheet_symbols(source: &str) -> Option<Vec<SheetSymbol>> {
     let document = parse_sexp(source).ok()?;
     if document.head() != Some("kicad_sch") {
         return None;
@@ -147,7 +187,12 @@ fn sheet_symbols(source: &str) -> Option<Vec<(String, String)>> {
                 continue;
             }
             let file = node.get(2)?.as_str()?.to_owned();
-            found.push((uuid.clone(), file));
+            let span = quoted_strings(source, property).nth(1)?;
+            found.push(SheetSymbol {
+                uuid: uuid.clone(),
+                file,
+                span,
+            });
         }
     }
     Some(found)
@@ -217,6 +262,24 @@ pub(crate) fn resolve(path: &Path) -> PathBuf {
         }
         _ => path.to_path_buf(),
     }
+}
+
+/// `file` as a sheet in `folder` would name it: relative, with `/` separators.
+/// Both must be [`resolve`]d. Absolute when no relative path exists.
+pub(crate) fn relative_sheetfile(folder: &Path, file: &Path) -> String {
+    let from: Vec<Component> = folder.components().collect();
+    let to: Vec<Component> = file.components().collect();
+    let shared = from.iter().zip(&to).take_while(|(a, b)| a == b).count();
+    if shared == 0 {
+        return file.to_string_lossy().into_owned();
+    }
+    let mut parts = vec!["..".to_owned(); from.len() - shared];
+    parts.extend(
+        to[shared..]
+            .iter()
+            .map(|part| part.as_os_str().to_string_lossy().into_owned()),
+    );
+    parts.join("/")
 }
 
 /// The deepest folder that holds `folder` and every file, where one journal
@@ -557,9 +620,11 @@ mod tests {
         // Four sheet symbols; the shared file is placed by two of them.
         assert_eq!(hierarchy.placements.len(), 4);
         // The chain KiCad gives R3's sheet in its netlist.
+        let leaf = hierarchy.placements
+            ["/5c0eb261-ed77-46f8-b89a-8b0c68833e04/7b1f7a52-0d7e-4a56-9d3c-1f0a2b3c4d5e"];
+        assert_eq!(hierarchy.uses[leaf].file, "deep/leaf.kicad_sch");
         assert_eq!(
-            hierarchy.placements
-                ["/5c0eb261-ed77-46f8-b89a-8b0c68833e04/7b1f7a52-0d7e-4a56-9d3c-1f0a2b3c4d5e"],
+            hierarchy.uses[leaf].child,
             dir.join("sub/deep/leaf.kicad_sch")
         );
     }
@@ -582,6 +647,15 @@ mod tests {
         let hierarchy = SheetHierarchy::read(&pro).unwrap();
         assert!(hierarchy.files.contains_key(&dir.join("other.kicad_sch")));
         assert!(hierarchy.placements.contains_key("/s"));
+    }
+
+    #[test]
+    fn relative_sheetfiles_climb_and_descend() {
+        let name = |from: &str, to: &str| relative_sheetfile(Path::new(from), Path::new(to));
+        assert_eq!(name("/p", "/p/a.kicad_sch"), "a.kicad_sch");
+        assert_eq!(name("/p", "/p/s/a.kicad_sch"), "s/a.kicad_sch");
+        assert_eq!(name("/p/s", "/p/a.kicad_sch"), "../a.kicad_sch");
+        assert_eq!(name("/p/s/t", "/p/u/a.kicad_sch"), "../../u/a.kicad_sch");
     }
 
     #[test]

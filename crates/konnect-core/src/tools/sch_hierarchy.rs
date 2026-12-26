@@ -10,6 +10,10 @@
 
 use crate::mcp::{error::ToolErrorKind, protocol::CallToolResult};
 use crate::tool;
+use crate::tools::sheet_files::{
+    journal_folder, relative_sheetfile, resolve, rewrite_board_sheetfiles, RenameSet,
+    SheetHierarchy,
+};
 use crate::tools::{
     get_path, invalid_arg, opt_f64, opt_positive_f64, opt_str, project_name_for, require_f64,
     require_str, ToolContext, ToolDef,
@@ -22,7 +26,7 @@ use konnect_sexp::{
     FileTransition, ItemAnchor, ItemId, SchematicCommand,
 };
 use serde_json::{json, Value};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 pub fn tools() -> Vec<ToolDef> {
@@ -108,7 +112,8 @@ pub fn tools() -> Vec<ToolDef> {
             "Rename, resize, reposition, or repoint (Sheetfile) an existing sheet. Provide \
              at least one of: new_name, new_file, or both x+y, or both width+height. Does \
              NOT rename the child file on disk when new_file is given — it only repoints \
-             the reference; the file itself must already exist at that path.",
+             the reference; the file itself must already exist at that path. Use move_sheet_file \
+             to rename or move the file with every reference to it.",
             json!({
                 "type": "object",
                 "properties": {
@@ -138,6 +143,27 @@ pub fn tools() -> Vec<ToolDef> {
             }),
             |args, ctx| async move { handle_move_sheet(args, ctx).await }
         ),
+        tool!(
+            "move_sheet_file",
+            "Move or rename a child sheet's .kicad_sch file and update everything in the \
+             project that names it: every sheet that places it, the sheets it places itself \
+             (their paths are relative to it), and the board's sheetfile entries. Creates \
+             missing folders, refuses to overwrite a file, and undoes everything if a step \
+             fails. Refuses while KiCad has the schematic open, or the board when that needs \
+             a change; close them first. Does not move the sheet's box on the page (move_sheet) \
+             or rename the root sheet (rename_project). Use dry_run first.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "schematic": { "type": "string", "description": "Path to the sheet file to move" },
+                    "new_file": { "type": "string", "description": "New path with filename, relative to the project folder (or absolute, inside it), e.g. 'sheets/power.kicad_sch'. Giving the current path moves nothing and only brings outdated board entries for this sheet up to date." },
+                    "dry_run": { "type": "boolean", "description": "Report the planned changes, and in blocked_by anything that would refuse them, without touching anything. Default false.", "default": false }
+                },
+                "required": ["schematic", "new_file"]
+            }),
+            |args, ctx| async move { handle_move_sheet_file(args, ctx).await }
+        )
+        .with_board_access(crate::tools::BoardAccess::ClosedBoardOnly),
         tool!(
             "delete_sheet",
             "Remove a sheet reference from the parent schematic. Does NOT delete the child \
@@ -1397,6 +1423,329 @@ async fn handle_move_sheet(args: &Value, _ctx: &ToolContext) -> anyhow::Result<C
             sheet_name
         ))),
     }
+}
+
+/// Why the project cannot be edited now: KiCad has one of its sheets open, or
+/// the board when `board` needs a rewrite.
+async fn sheet_move_blocker(
+    ctx: &ToolContext,
+    sheets: impl Iterator<Item = &PathBuf>,
+    board: Option<&Path>,
+) -> anyhow::Result<Option<CallToolResult>> {
+    // KiCad locks the root it opened, not each child, and its next save would
+    // write the old names back, so every sheet of the project is checked.
+    for sheet in sheets {
+        konnect_sexp::writer::ensure_kicad_design_document_is_closed(sheet)?;
+    }
+    match board {
+        Some(board) => {
+            super::pcb_board::refuse_if_board_open_in_kicad(ctx, board, "sheet file rename").await
+        }
+        None => Ok(None),
+    }
+}
+
+/// Create `folder` and its missing parents, returning those created, deepest
+/// first. Nothing is left behind on failure.
+fn create_folders(folder: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let missing: Vec<PathBuf> = folder
+        .ancestors()
+        .take_while(|ancestor| !ancestor.exists())
+        .map(Path::to_path_buf)
+        .collect();
+    std::fs::create_dir_all(folder).inspect_err(|_| remove_folders(&missing))?;
+    Ok(missing)
+}
+
+/// Remove folders this call created. One that is not empty was used by
+/// someone else meanwhile and stays.
+fn remove_folders(created: &[PathBuf]) {
+    for folder in created {
+        let _ = std::fs::remove_dir(folder);
+    }
+}
+
+async fn handle_move_sheet_file(args: &Value, ctx: &ToolContext) -> anyhow::Result<CallToolResult> {
+    let requested = get_path(args, "schematic")?;
+    let new_file = match require_str(args, "new_file") {
+        Ok(v) => v,
+        Err(e) => return Ok(e),
+    };
+    let dry_run = args
+        .get("dry_run")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    if !requested.is_file() {
+        return Ok(CallToolResult::error_kind(
+            ToolErrorKind::FileNotFound {
+                path: requested.display().to_string(),
+            },
+            format!("Sheet file not found: {}", requested.display()),
+        ));
+    }
+    if requested.is_symlink() {
+        return Ok(invalid_arg(
+            "schematic",
+            "is a symbolic link; name the file it points to",
+        ));
+    }
+    let owner = match super::resolve_schematic_ownership(&requested) {
+        Ok(Some(owner)) => owner,
+        Ok(None) => {
+            return Ok(invalid_arg(
+                "schematic",
+                "belongs to no KiCad project, so the sheets that place it are unknown",
+            ))
+        }
+        Err(error) => return Ok(error.into_tool_result()),
+    };
+    let project_dir = resolve(&parent_dir(&owner.project_file));
+    if !dry_run {
+        konnect_sexp::recover_file_transactions(&project_dir)?;
+    }
+    let hierarchy = SheetHierarchy::read(&owner.project_file)?;
+
+    let source = resolve(&requested);
+    if hierarchy.roots.contains(&source) {
+        return Ok(invalid_arg(
+            "schematic",
+            "is a root sheet of its project, not a sheet another one places; rename_project \
+             renames the root together with the project",
+        ));
+    }
+    let target = resolve(&project_dir.join(new_file));
+    if target.extension().and_then(|e| e.to_str()) != Some("kicad_sch") {
+        return Ok(invalid_arg(
+            "new_file",
+            "must name a .kicad_sch file, folder and filename both",
+        ));
+    }
+    if !target.starts_with(&project_dir) {
+        return Ok(invalid_arg(
+            "new_file",
+            "must stay inside the project folder",
+        ));
+    }
+    // The current path is accepted: it moves nothing, and brings board entries
+    // left behind by an earlier manual move up to date.
+    let moves = target != source;
+    if moves && target.symlink_metadata().is_ok() {
+        return Ok(CallToolResult::error_kind(
+            ToolErrorKind::Conflict {
+                paths: vec![target.display().to_string()],
+            },
+            format!(
+                "Refusing to move the sheet: {} already exists. Nothing was changed.",
+                target.display()
+            ),
+        ));
+    }
+
+    // Each sheet symbol names its file relative to the sheet that holds it, so
+    // two sets change: the symbols that place the moved file, and the symbols
+    // inside it, whose own folder moves.
+    let mut renamed: BTreeMap<usize, String> = BTreeMap::new();
+    let mut affected = HashSet::new();
+    for (index, sheet) in hierarchy.uses.iter().enumerate() {
+        let (folder, child) = if sheet.child == source {
+            (parent_dir(&sheet.parent), &target)
+        } else if sheet.parent == source {
+            (parent_dir(&target), &sheet.child)
+        } else {
+            continue;
+        };
+        affected.insert(index);
+        if !moves || (sheet.parent == source && parent_dir(&source) == folder) {
+            continue; // Keep the saved spelling of a path that still holds.
+        }
+        let file = if Path::new(&sheet.file).is_absolute() {
+            child.to_string_lossy().into_owned()
+        } else {
+            relative_sheetfile(&folder, child)
+        };
+        if file != sheet.file {
+            renamed.insert(index, file);
+        }
+    }
+
+    let relative = |path: &Path| relative_sheetfile(&project_dir, path);
+    let after_move = |path: &Path| {
+        if path == source {
+            target.clone()
+        } else {
+            path.to_path_buf()
+        }
+    };
+    let mut transitions = Vec::new();
+    let mut sheets_updated = Vec::new();
+    let parents: BTreeSet<&PathBuf> = renamed
+        .keys()
+        .map(|index| &hierarchy.uses[*index].parent)
+        .collect();
+    for parent in parents {
+        let changes: Vec<Value> = renamed
+            .iter()
+            .filter(|(index, _)| hierarchy.uses[**index].parent == *parent)
+            .map(|(index, to)| json!({ "from": hierarchy.uses[*index].file, "to": to }))
+            .collect();
+        sheets_updated.push(json!({
+            "file": relative(&after_move(parent)),
+            "sheetfiles": changes,
+        }));
+        transitions.push(FileTransition::replace(
+            after_move(parent),
+            hierarchy.files[parent].clone(),
+            hierarchy.with_sheetfiles(parent, &renamed),
+        ));
+    }
+
+    // A footprint repeats the text of the sheet symbol its path leads to. Its
+    // own text may be older than that symbol's, so the path decides.
+    let board = resolve(&owner.project_file.with_extension("kicad_pcb"));
+    let mut board_report = Value::Null;
+    let mut board_changes = false;
+    if board.exists() {
+        let before = read_consistent(&board)?;
+        let stale: HashSet<&str> = renamed
+            .keys()
+            .map(|index| hierarchy.uses[*index].file.as_str())
+            .collect();
+        let mut unmatched = 0usize;
+        let (after, hits) = rewrite_board_sheetfiles(&before, |chain, file| {
+            match chain.and_then(|chain| hierarchy.placements.get(chain)) {
+                Some(index) if affected.contains(index) => Some(
+                    renamed
+                        .get(index)
+                        .unwrap_or(&hierarchy.uses[*index].file)
+                        .clone(),
+                ),
+                Some(_) => None,
+                None => {
+                    unmatched += usize::from(chain != Some("") && stale.contains(file));
+                    None
+                }
+            }
+        });
+        board_changes = hits > 0;
+        board_report = json!({
+            "file": relative(&board),
+            "footprints_updated": hits,
+            "footprints_unmatched": unmatched,
+        });
+        if board_changes {
+            transitions.push(FileTransition::replace(&board, before, after));
+        }
+    }
+
+    let nothing_to_do = !moves && transitions.is_empty();
+    let blocker = if nothing_to_do {
+        Ok(None)
+    } else {
+        sheet_move_blocker(
+            ctx,
+            hierarchy.files.keys(),
+            board_changes.then_some(board.as_path()),
+        )
+        .await
+    };
+    let blocked_by = match blocker {
+        Ok(None) => Value::Null,
+        blocked if !dry_run => {
+            return blocked.map(|refusal| refusal.expect("a missing blocker is handled above"))
+        }
+        Ok(Some(refusal)) => json!(refusal_message(&refusal)),
+        Err(error) => json!(error.to_string()),
+    };
+
+    if !dry_run && !nothing_to_do {
+        let renames: Vec<(PathBuf, PathBuf)> = moves
+            .then(|| (source.clone(), target.clone()))
+            .into_iter()
+            .collect();
+        let journal_dir = journal_folder(
+            &project_dir,
+            transitions.iter().map(|transition| transition.path()),
+        );
+        let created = create_folders(&parent_dir(&target)).map_err(|error| {
+            anyhow::anyhow!(
+                "Cannot create folder {}: {error}. Nothing was changed.",
+                parent_dir(&target).display()
+            )
+        })?;
+        let outcome = RenameSet {
+            operation: "move_sheet_file",
+            folder: &journal_dir,
+            renames: &renames,
+            transitions,
+            targets: &renames,
+        }
+        .commit();
+        if !matches!(outcome, Ok(None)) {
+            remove_folders(&created);
+        }
+        if let Some(failed) = outcome? {
+            return Ok(failed);
+        }
+        if let Some(reason) = sheet_move_unproven(&owner.project_file, &hierarchy, &source, &target)
+        {
+            return Ok(super::mutation_outcome_uncertain(
+                &target,
+                "move_sheet_file",
+                reason,
+            ));
+        }
+    }
+
+    Ok(CallToolResult::json(&json!({
+        "dry_run": dry_run,
+        "moved": moves && !dry_run,
+        "from": relative(&source),
+        "to": relative(&target),
+        "sheets_updated": sheets_updated,
+        "board": board_report,
+        "missing_sheets": hierarchy.missing.iter()
+            .map(|path| relative(path))
+            .collect::<Vec<_>>(),
+        "blocked_by": blocked_by,
+    })))
+}
+
+fn refusal_message(refusal: &CallToolResult) -> String {
+    let crate::mcp::protocol::ToolContent::Text { text } = &refusal.content[0] else {
+        return "the board cannot be edited now".to_owned();
+    };
+    serde_json::from_str::<Value>(text)
+        .ok()
+        .and_then(|body| body["message"].as_str().map(str::to_owned))
+        .unwrap_or_else(|| text.clone())
+}
+
+/// Read the hierarchy back: every sheet symbol must lead to the file it did
+/// before, the moved one under its new name. `None` when that holds.
+fn sheet_move_unproven(
+    project_file: &Path,
+    before: &SheetHierarchy,
+    source: &Path,
+    target: &Path,
+) -> Option<String> {
+    let after = match SheetHierarchy::read(project_file) {
+        Ok(after) => after,
+        Err(error) => return Some(error.to_string()),
+    };
+    let leads_to = |hierarchy: &SheetHierarchy| -> BTreeMap<String, PathBuf> {
+        hierarchy
+            .placements
+            .iter()
+            .map(|(chain, index)| (chain.clone(), hierarchy.uses[*index].child.clone()))
+            .collect()
+    };
+    let mut expected = leads_to(before);
+    for child in expected.values_mut().filter(|child| *child == source) {
+        *child = target.to_path_buf();
+    }
+    (leads_to(&after) != expected)
+        .then(|| "The saved sheets no longer lead to the same files.".to_owned())
 }
 
 async fn handle_delete_sheet(args: &Value, _ctx: &ToolContext) -> anyhow::Result<CallToolResult> {
@@ -5116,5 +5465,328 @@ mod page_tests {
         for (n, w, h) in PAPER_SIZES {
             assert!(w > h, "{n} is listed portrait; the table is landscape");
         }
+    }
+}
+
+/// `move_sheet_file` on a hierarchy with sheets in several folders and a board
+/// (see `tests/fixtures/sheet_files_kicad10/README.md`).
+#[cfg(test)]
+mod move_sheet_file_tests {
+    use super::*;
+    use crate::tools::pcb_board::board_mock::{ctx_talking_to, spawn_kicad_holding_board};
+    use crate::tools::sheet_files::fixture::{board_sheetfiles, copy_to, project, read, snapshot};
+    use crate::tools::sheet_files::rewrite_hook;
+
+    async fn call(
+        dir: &Path,
+        ctx: &ToolContext,
+        sheet: &str,
+        new_file: &str,
+        dry_run: bool,
+    ) -> anyhow::Result<CallToolResult> {
+        handle_move_sheet_file(
+            &json!({ "schematic": dir.join(sheet), "new_file": new_file, "dry_run": dry_run }),
+            ctx,
+        )
+        .await
+    }
+
+    async fn moved(dir: &Path, sheet: &str, new_file: &str) -> Value {
+        let result = call(dir, &ctx_talking_to(String::new()), sheet, new_file, false)
+            .await
+            .unwrap();
+        assert!(!result.is_error, "{result:?}");
+        body(&result)
+    }
+
+    fn body(result: &CallToolResult) -> Value {
+        let crate::mcp::protocol::ToolContent::Text { text } = &result.content[0] else {
+            panic!("expected text");
+        };
+        serde_json::from_str(text).unwrap()
+    }
+
+    fn sheetfiles(sheet: &Path) -> Vec<String> {
+        read(sheet)
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix("(property \"Sheetfile\" \""))
+            .map(|rest| rest.trim_end_matches('"').to_owned())
+            .collect()
+    }
+
+    fn on_board(dir: &Path) -> Vec<String> {
+        board_sheetfiles(&read(&dir.join("demo.kicad_pcb")))
+            .into_iter()
+            .map(|(reference, file)| format!("{reference} {file}"))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn moving_a_shared_sheet_updates_both_symbols_and_the_board() {
+        let tmp = project();
+        let dir = tmp.path();
+        let (sheet, root) = (
+            read(&dir.join("strip.kicad_sch")),
+            read(&dir.join("demo.kicad_sch")),
+        );
+        let result = moved(dir, "strip.kicad_sch", "sheets/audio/channel.kicad_sch").await;
+
+        assert!(!dir.join("strip.kicad_sch").exists());
+        assert_eq!(read(&dir.join("sheets/audio/channel.kicad_sch")), sheet);
+        assert_eq!(
+            read(&dir.join("demo.kicad_sch"))
+                .replace("sheets/audio/channel.kicad_sch", "strip.kicad_sch"),
+            root,
+            "only the Sheetfile text may change"
+        );
+        assert_eq!(
+            sheetfiles(&dir.join("demo.kicad_sch")),
+            [
+                "sub/mid.kicad_sch",
+                "sheets/audio/channel.kicad_sch",
+                "sheets/audio/channel.kicad_sch"
+            ]
+        );
+        assert_eq!(
+            on_board(dir),
+            [
+                "R1 demo.kicad_sch",
+                "R2 sub/mid.kicad_sch",
+                "R3 deep/leaf.kicad_sch",
+                "R4 sheets/audio/channel.kicad_sch",
+                "R5 sheets/audio/channel.kicad_sch"
+            ]
+        );
+        assert_eq!(result["moved"], true);
+        assert_eq!(result["board"]["footprints_updated"], 2);
+        assert_eq!(result["to"], "sheets/audio/channel.kicad_sch");
+    }
+
+    /// The sheets below the moved one are named relative to it.
+    #[tokio::test]
+    async fn moving_a_parent_keeps_its_nested_sheet_reachable() {
+        let tmp = project();
+        let dir = tmp.path();
+        moved(dir, "sub/mid.kicad_sch", "top/mid.kicad_sch").await;
+        assert_eq!(
+            sheetfiles(&dir.join("top/mid.kicad_sch")),
+            ["../sub/deep/leaf.kicad_sch"]
+        );
+        // KiCad's netlist gives R3 the nested symbol's text, unchanged.
+        assert_eq!(
+            on_board(dir)[1..3],
+            ["R2 top/mid.kicad_sch", "R3 ../sub/deep/leaf.kicad_sch"]
+        );
+    }
+
+    #[tokio::test]
+    async fn moving_a_nested_sheet_names_it_relative_to_its_parent() {
+        let tmp = project();
+        let dir = tmp.path();
+        moved(dir, "sub/deep/leaf.kicad_sch", "leaf.kicad_sch").await;
+        assert_eq!(
+            sheetfiles(&dir.join("sub/mid.kicad_sch")),
+            ["../leaf.kicad_sch"]
+        );
+        assert_eq!(on_board(dir)[2], "R3 ../leaf.kicad_sch");
+    }
+
+    /// Renaming in place leaves the nested reference spelled as it was.
+    #[tokio::test]
+    async fn renaming_in_place_leaves_the_sheets_below_alone() {
+        let tmp = project();
+        let dir = tmp.path();
+        let mid = read(&dir.join("sub/mid.kicad_sch"));
+        moved(dir, "sub/mid.kicad_sch", "sub/power.kicad_sch").await;
+        assert_eq!(read(&dir.join("sub/power.kicad_sch")), mid);
+        assert_eq!(on_board(dir)[1], "R2 sub/power.kicad_sch");
+    }
+
+    /// The state of the original report: the sheet was moved by hand and
+    /// repointed, and the board was left behind.
+    #[tokio::test]
+    async fn naming_the_current_path_brings_the_board_up_to_date() {
+        let tmp = project();
+        let dir = tmp.path();
+        let board = dir.join("demo.kicad_pcb");
+        std::fs::write(
+            &board,
+            read(&board).replace("sub/mid.kicad_sch", "mid.kicad_sch"),
+        )
+        .unwrap();
+        let result = moved(dir, "sub/mid.kicad_sch", "sub/mid.kicad_sch").await;
+        assert_eq!(result["moved"], false);
+        assert_eq!(result["board"]["footprints_updated"], 1);
+        assert_eq!(on_board(dir)[1], "R2 sub/mid.kicad_sch");
+        // And again, with nothing left to do.
+        let before = snapshot(dir);
+        moved(dir, "sub/mid.kicad_sch", "sub/mid.kicad_sch").await;
+        assert_eq!(snapshot(dir), before);
+    }
+
+    #[tokio::test]
+    async fn the_dry_run_reports_the_same_changes_and_makes_none() {
+        let tmp = project();
+        let dir = tmp.path();
+        let before = snapshot(dir);
+        let ctx = ctx_talking_to(String::new());
+        let args = ("sub/mid.kicad_sch", "new/mid.kicad_sch");
+        let planned = body(&call(dir, &ctx, args.0, args.1, true).await.unwrap());
+        assert_eq!(snapshot(dir), before);
+        let done = moved(dir, args.0, args.1).await;
+        for field in ["from", "to", "sheets_updated", "board", "blocked_by"] {
+            assert_eq!(planned[field], done[field], "{field}");
+        }
+        assert_eq!(planned["sheets_updated"].as_array().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn refusals_leave_the_project_alone() {
+        let tmp = project();
+        let dir = tmp.path();
+        let before = snapshot(dir);
+        let ctx = ctx_talking_to(String::new());
+        for (sheet, new_file, kind) in [
+            ("strip.kicad_sch", "sub/mid.kicad_sch", "conflict"),
+            ("strip.kicad_sch", "../strip.kicad_sch", "invalid_argument"),
+            ("strip.kicad_sch", "sheets/", "invalid_argument"),
+            ("demo.kicad_sch", "root.kicad_sch", "invalid_argument"),
+            ("absent.kicad_sch", "a.kicad_sch", "file_not_found"),
+        ] {
+            let result = call(dir, &ctx, sheet, new_file, false).await.unwrap();
+            assert!(result.is_error, "{sheet} -> {new_file}");
+            assert_eq!(
+                body(&result)["error"]["kind"],
+                kind,
+                "{sheet} -> {new_file}"
+            );
+            assert_eq!(snapshot(dir), before, "{sheet} -> {new_file}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_board_open_in_kicad_is_reported_and_nothing_is_written() {
+        let tmp = project();
+        let dir = tmp.path();
+        let before = snapshot(dir);
+        let server = spawn_kicad_holding_board(&dir.join("demo.kicad_pcb"), |_| None);
+        let ctx = ctx_talking_to(server.address().to_string());
+        let (sheet, new_file) = ("strip.kicad_sch", "sheets/strip.kicad_sch");
+
+        let planned = body(&call(dir, &ctx, sheet, new_file, true).await.unwrap());
+        assert!(
+            planned["blocked_by"]
+                .as_str()
+                .unwrap()
+                .contains("holds this board open"),
+            "{planned}"
+        );
+        assert_eq!(planned["board"]["footprints_updated"], 2);
+        let refused = call(dir, &ctx, sheet, new_file, false).await.unwrap();
+        assert!(refused.is_error);
+        assert_eq!(snapshot(dir), before);
+    }
+
+    /// KiCad locks the root sheet it opened, not the children.
+    #[tokio::test]
+    async fn a_schematic_open_in_kicad_refuses_a_move_that_does_not_touch_it() {
+        let tmp = project();
+        let dir = tmp.path();
+        std::fs::write(dir.join("~demo.kicad_sch.lck"), "user\nhost\n").unwrap();
+        let before = snapshot(dir);
+        let ctx = ctx_talking_to(String::new());
+        call(
+            dir,
+            &ctx,
+            "sub/deep/leaf.kicad_sch",
+            "leaf.kicad_sch",
+            false,
+        )
+        .await
+        .expect_err("dispatch classifies the lock");
+        assert_eq!(snapshot(dir), before);
+    }
+
+    /// A save landing between the move and the rewrite is kept, and the move
+    /// is undone, new folders included.
+    #[tokio::test]
+    async fn a_parent_saved_meanwhile_undoes_the_move() {
+        let tmp = project();
+        let dir = tmp.path().to_path_buf();
+        let root = dir.join("demo.kicad_sch");
+        let mut expected = snapshot(&dir);
+        let saved = format!("{}\n", read(&root));
+        expected.insert("demo.kicad_sch".to_owned(), Some(saved.clone()));
+        rewrite_hook::set(move || std::fs::write(&root, saved).unwrap());
+        let ctx = ctx_talking_to(String::new());
+        let result = call(&dir, &ctx, "strip.kicad_sch", "a/b/strip.kicad_sch", false)
+            .await
+            .unwrap();
+        assert!(!rewrite_hook::armed());
+        assert_eq!(body(&result)["error"]["kind"], "conflict");
+        assert_eq!(snapshot(&dir), expected);
+    }
+
+    /// The board and root are rewritten before the nested parent, whose folder
+    /// refuses the write.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_write_failing_part_way_undoes_everything() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = project();
+        let dir = tmp.path();
+        // Place the shared sheet from the nested parent as well.
+        let mid = dir.join("sub/mid.kicad_sch");
+        std::fs::write(
+            &mid,
+            read(&mid).replace("deep/leaf.kicad_sch", "../strip.kicad_sch"),
+        )
+        .unwrap();
+        let before = snapshot(dir);
+        let sealed = dir.join("sub");
+        std::fs::set_permissions(&sealed, std::fs::Permissions::from_mode(0o555)).unwrap();
+        if std::fs::write(sealed.join("probe"), "").is_ok() {
+            return; // Permissions are not enforced (running as root).
+        }
+        let ctx = ctx_talking_to(String::new());
+        let result = call(dir, &ctx, "strip.kicad_sch", "a/strip.kicad_sch", false).await;
+        std::fs::set_permissions(&sealed, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(result.is_err(), "{result:?}");
+        assert_eq!(snapshot(dir), before);
+    }
+
+    #[tokio::test]
+    async fn a_sheet_of_no_project_is_refused() {
+        let tmp = project();
+        let dir = tmp.path();
+        std::fs::remove_file(dir.join("demo.kicad_pro")).unwrap();
+        let ctx = ctx_talking_to(String::new());
+        let result = call(dir, &ctx, "strip.kicad_sch", "a.kicad_sch", false)
+            .await
+            .unwrap();
+        assert_eq!(body(&result)["error"]["kind"], "invalid_argument");
+        assert!(dir.join("strip.kicad_sch").exists());
+    }
+
+    /// Two projects placing one sheet: the other's references would break.
+    #[tokio::test]
+    async fn a_sheet_two_projects_place_is_refused() {
+        let tmp = project();
+        let dir = tmp.path();
+        copy_to(&dir.join("nested"));
+        let root = dir.join("demo.kicad_sch");
+        std::fs::write(
+            &root,
+            read(&root).replace("\"strip.kicad_sch", "\"nested/strip.kicad_sch"),
+        )
+        .unwrap();
+        let before = snapshot(dir);
+        let ctx = ctx_talking_to(String::new());
+        let result = call(dir, &ctx, "nested/strip.kicad_sch", "a.kicad_sch", false)
+            .await
+            .unwrap();
+        assert_eq!(body(&result)["error"]["kind"], "conflict");
+        assert_eq!(snapshot(dir), before);
     }
 }
