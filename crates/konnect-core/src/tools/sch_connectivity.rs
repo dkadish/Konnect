@@ -39,7 +39,7 @@ use konnect_sexp::{
     },
     SexpNode,
 };
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 /// The coincidence tolerance the connectivity tools have always used, in mm.
 /// `find_orphan_items` takes its own as an argument; the rest use this.
@@ -250,10 +250,6 @@ pub(crate) struct NetGraph {
     parent: HashMap<(i64, i64), NetRoot>,
     /// The winning name per root, resolved once at the end of seeding.
     root_names: HashMap<NetRoot, String>,
-    /// Every name on each root, sorted. A caller classifying a net — is this a
-    /// rail? is it ground? — must read all of them: the winning name can be a
-    /// global label that says nothing about the `+3V3` alias beside it.
-    root_aliases: HashMap<NetRoot, BTreeSet<String>>,
 }
 
 impl NetGraph {
@@ -262,7 +258,6 @@ impl NetGraph {
             point_nets: HashMap::new(),
             parent: HashMap::new(),
             root_names: HashMap::new(),
-            root_aliases: HashMap::new(),
         }
     }
 
@@ -337,17 +332,6 @@ impl NetGraph {
         self.root_names.get(&root).cloned()
     }
 
-    /// Every name on the net at `root`, sorted, empty when nothing names it.
-    ///
-    /// [`name_of_root`](Self::name_of_root) answers what the net is *called*;
-    /// this answers what it is *known as*, which is the question a classifier
-    /// asks. A rail whose winning name is the global label `SYS` is still the
-    /// `+3V3` rail, and reading only the winner made it neither a rail to
-    /// decouple nor a pull-up destination.
-    pub(crate) fn aliases_of_root(&self, root: NetRoot) -> BTreeSet<String> {
-        self.root_aliases.get(&root).cloned().unwrap_or_default()
-    }
-
     /// Join the points that carry the same name.
     ///
     /// KiCad nets a sheet by name as well as by wire: two segments each
@@ -384,14 +368,9 @@ impl NetGraph {
     /// there is nothing to resolve until the graph stops moving.
     fn name_nets(&mut self) {
         let mut best: HashMap<NetRoot, NetName> = HashMap::new();
-        let mut aliases: HashMap<NetRoot, BTreeSet<String>> = HashMap::new();
         for k in self.point_nets.keys().copied().collect::<Vec<_>>() {
             let root = self.find(k);
             for candidate in self.point_nets[&k].clone() {
-                aliases
-                    .entry(root)
-                    .or_default()
-                    .insert(candidate.name.clone());
                 let wins = match best.get(&root) {
                     Some(held) => names_ahead_of(&candidate, held),
                     None => true,
@@ -405,7 +384,6 @@ impl NetGraph {
             .into_iter()
             .map(|(root, name)| (root, name.name))
             .collect();
-        self.root_aliases = aliases;
     }
 
     /// The name of the net at a point — [`root_at`](Self::root_at) then
@@ -526,6 +504,31 @@ pub(crate) fn net_graph_for(tree: &SexpNode, wires: &[Wire], labels: &[Label]) -
     )
 }
 
+/// The wire-side corner of every bus entry that provably has one.
+///
+/// An entry terminates a wire only when saved geometry proves exactly one
+/// corner lies on a bus. Zero matches are detached; two matches are ambiguous
+/// between buses. Neither case licenses a guessed wire side.
+fn wire_side_entry_points(tree: &SexpNode, on_bus: &WireIndex) -> Vec<(f64, f64)> {
+    extract_bus_entries(tree)
+        .into_iter()
+        .filter_map(|entry| entry.endpoints())
+        .filter_map(
+            |(at, far)| match (on_bus.covers(at.0, at.1), on_bus.covers(far.0, far.1)) {
+                (true, false) => Some(far),
+                (false, true) => Some(at),
+                _ => None,
+            },
+        )
+        .collect()
+}
+
+/// [`wire_side_entry_points`] for a caller without a [`ConnectivityIndex`], at
+/// [`COINCIDENT_TOLERANCE`].
+pub(crate) fn bus_entry_wire_points(tree: &SexpNode, buses: &[Wire]) -> Vec<(f64, f64)> {
+    wire_side_entry_points(tree, &WireIndex::build(buses, COINCIDENT_TOLERANCE))
+}
+
 // ─── The index ────────────────────────────────────────────────────────────────
 
 /// A pin on the sheet, with the reference designator that owns it. Unit-aware
@@ -594,20 +597,7 @@ impl<'a> ConnectivityIndex<'a> {
         let junctions = extract_junctions(tree);
         let sheet_pins = extract_sheet_pins(tree);
         let on_bus = WireIndex::build(buses, tolerance);
-        // An entry terminates a wire only when saved geometry proves exactly
-        // one corner lies on a bus. Zero matches are detached; two matches are
-        // ambiguous between buses. Neither case licenses a guessed wire side.
-        let bus_entry_wire_points = extract_bus_entries(tree)
-            .into_iter()
-            .filter_map(|entry| entry.endpoints())
-            .filter_map(|(at, far)| {
-                match (on_bus.covers(at.0, at.1), on_bus.covers(far.0, far.1)) {
-                    (true, false) => Some(far),
-                    (false, true) => Some(at),
-                    _ => None,
-                }
-            })
-            .collect::<Vec<_>>();
+        let bus_entry_wire_points = wire_side_entry_points(tree, &on_bus);
 
         ConnectivityIndex {
             wires,
@@ -1221,9 +1211,10 @@ mod agreement_tests {
         assert_eq!(stub, rail, "TP7 joins the rail through the ALT alias");
         assert_eq!(graph.name_of_root(rail), Some("+3V3".to_string()));
         assert!(
-            graph.aliases_of_root(rail).contains("ALT"),
-            "the alias survives to the classifiers: {:?}",
-            graph.aliases_of_root(rail)
+            label_roots(&mut graph, &labels)
+                .iter()
+                .any(|(root, label)| *root == rail && label.net == "ALT"),
+            "the alias survives to the classifiers"
         );
 
         // The same join without an alias: two `+3V3` power symbols on separate

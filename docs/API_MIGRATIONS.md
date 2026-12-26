@@ -2214,3 +2214,44 @@ Also new:
   there and does not discard the review. KiCAD design files are refused.
 
 Each page reruns the review, DRC included. Prefer `output` for large designs.
+
+## Unreleased: schematic audits follow nets across sheets (minor release)
+
+With `schematic_scope: "hierarchy"`, and in `run_design_review`,
+`audit_power_rails`, `audit_decoupling` and `audit_connections` now join nets
+across sheets through global labels, global power symbols and sheet pins. Each
+sheet used to be judged alone, so a sheet that only passed a rail through was
+reported as an undecoupled rail.
+
+- `audit_power_rails` reports one finding per rail, on the first sheet that draws
+  it. `power_nets` lists each rail once instead of once per sheet, and the new
+  `rails` gives its names and `sheet_instance_paths`.
+- `audit_connections` finds pull-ups on other sheets. A pin with a reset and a
+  data function, such as `~{HOLD}/~{RESET}/IO3`, is not reported when its net name
+  or the pin at the other end shows a data line. It is listed with the reason in
+  the new `pins_not_treated_as_reset`; `run_design_review` gives the count. With
+  no such evidence the finding stays, as `info`.
+- `audit_decoupling` adds `power_pin_nets`: the capacitors and capacitance on each
+  power net. New findings, by `rule`:
+
+  | `rule` | Severity | Meaning |
+  |---|---|---|
+  | `power_pin_no_decoupling` | error | no capacitor on the net, as before |
+  | `power_pin_decoupled_on_other_sheet` | warning | was an error |
+  | `decoupling_below_100nf` | warning | was not reported |
+  | `no_single_100nf_capacitor` | info | several small capacitors add up to 100 nF |
+  | `decoupling_value_unreadable` | info | under 100 nF as far as values can be read |
+
+  `pass_count` leaves out pins with an error or a warning, so it can be lower
+  than before.
+
+Buses are not followed. When nothing was found on a net that goes to another
+sheet through a bus, the finding is lowered to `info` and says so. When a sheet
+could not be read, errors of that kind become warnings and warnings become
+`info`; `diagnostics` still names the sheet.
+
+In `run_design_review`, a finding repeated by several uses of one sheet file is
+listed once with `sheet_instances`.
+
+The capacitance check also applies to the default file scope. Otherwise file
+scope still sees one sheet and gives the same answers as before.
