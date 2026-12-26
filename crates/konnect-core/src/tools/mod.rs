@@ -1754,7 +1754,9 @@ pub fn ensure_lib_symbol_in_schematic(
                 _ => {}
             }
         }
-        content.insert_str(ls_end, &format!("\n{}\n\t", indent_lib_symbol(&sym_def)));
+        let embedded = format!("\n{}\n\t", indent_lib_symbol(&sym_def));
+        let embedded = konnect_sexp::writer::with_line_endings_of(content, &embedded);
+        content.insert_str(ls_end, &embedded);
     }
     true
 }
@@ -1857,6 +1859,7 @@ pub(crate) fn reembed_lib_symbols(
 
     edits.sort_by_key(|&(start, ..)| std::cmp::Reverse(start));
     for (start, end, fresh) in edits {
+        let fresh = konnect_sexp::writer::with_line_endings_of(content, &fresh);
         content.replace_range(start..end, &fresh);
     }
     outcomes

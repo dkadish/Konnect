@@ -1,4 +1,5 @@
 pub mod parser;
+pub mod splice;
 pub mod writer;
 
 /// A node in a KiCad S-expression tree.

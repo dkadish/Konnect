@@ -6,7 +6,9 @@
 //! can be safely rebased when only unrelated items changed, while concurrent
 //! changes to the same item fail explicitly.
 
-use crate::writer::{apply_edits, find_direct_child_blocks, transact_atomic, SexpEdit};
+use crate::writer::{
+    apply_edits, find_direct_child_blocks, transact_atomic, with_line_endings_of, SexpEdit,
+};
 use crate::{parse_sexp, SexpError, SexpNode};
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -803,7 +805,11 @@ pub fn prepare_command(
             .iter()
             .map(|change| ItemChange {
                 id: change.id.clone(),
-                before: change.after.clone(),
+                // As the document now holds it, or undo would not find it.
+                before: change
+                    .after
+                    .as_deref()
+                    .map(|after| with_line_endings_of(current, after).into_owned()),
                 after: change.before.clone(),
                 anchor: change.anchor.clone(),
             })
@@ -1531,6 +1537,26 @@ mod tests {
         commit_command(path.path(), &outcome.inverse).expect("inverse matches inserted block");
 
         assert_eq!(std::fs::read_to_string(path.path()).unwrap(), SOURCE);
+    }
+
+    /// The block is formatted with `\n`, the file is not, and undo has to
+    /// recognise the block as the file holds it.
+    #[test]
+    fn insertion_into_a_crlf_document_keeps_crlf_and_undoes_exactly() {
+        let source = SOURCE.replace('\n', "\r\n");
+        let path = Path::new("sheet.kicad_sch");
+        let command = SchematicCommand::insert_item(
+            &source,
+            "(junction\n    (at 1 2)\n    (uuid \"new-item\")\n  )",
+            ItemAnchor::EndOfDocument,
+            "Add junction",
+        )
+        .unwrap();
+        let (inserted, outcome) = prepare_command(path, &source, &command).unwrap();
+        assert!(inserted.contains("new-item"));
+        assert!(!inserted.replace("\r\n", "").contains('\n'));
+        let (undone, _) = prepare_command(path, &inserted, &outcome.inverse).unwrap();
+        assert_eq!(undone, source);
     }
 
     #[test]
