@@ -663,8 +663,12 @@ async fn handle_server_stats(ctx: &std::sync::Arc<ToolContext>) -> CallToolResul
 }
 
 async fn handle_get_installation_info(ctx: &std::sync::Arc<ToolContext>) -> CallToolResult {
+    let config = crate::tools::ServerConfig {
+        ipc_address: ctx.ipc_address(),
+        ..ctx.config.clone()
+    };
     let info = crate::runtime_info::collect(
-        &ctx.config,
+        &config,
         &ctx.config_resolution,
         ctx.guidance.get().map(|probe| probe.as_ref()),
     )

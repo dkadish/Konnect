@@ -19,6 +19,15 @@ for wiring. Custom `graphics` still require explicit coordinates and glyphs
 that fit retain their established layout. Tool schemas and response shapes are
 unchanged; this does not infer electrical pin roles or redesign a supplied layout.
 
+## Unreleased: `launch_kicad_ui` works for a server started before KiCad (patch release)
+
+A server that found no KiCad when it started had no address to ask, so
+`launch_kicad_ui` without `board` always waited out its timeout and returned
+`ipc_ready: false`. It now finds the endpoint of the KiCad it started, and tools
+that take no board path use that endpoint from then on. An answer from another
+KiCad that was already running does not count. A configured or detected address
+is used as before.
+
 ## Unreleased: `launch_kicad_ui` opens a board, and says whether one is ready (minor release)
 
 `launch_kicad_ui` accepts `board`, the path of a `.kicad_pcb` file. It opens
@@ -166,9 +175,9 @@ successful response as before. Every successful call now takes about one second
 longer, and on the stdio transport no other request is answered during it.
 
 The viewer no longer inherits the server's stdin and stdout, which carry the
-stdio transport's JSON-RPC stream. Its stderr is read by the server and written
-to the server log as `schematic_viewer` warnings, so that output now stops when
-the server exits (#702).
+stdio transport's JSON-RPC stream. Its stderr goes to an unnamed temporary file
+rather than a pipe, so that the viewer outlives the server; it does not appear in
+the server log (#702).
 
 ## Unreleased: `get_board_extents` reads the live board and measures every item (minor release)
 
