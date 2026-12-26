@@ -196,6 +196,14 @@ before anything is written; it used to become a junction at 0.
 - `batch_rotate_labels` accepts `uuid` too. It counted labels it could not rotate
   as rotated; they are now listed in `errors`, and the call fails if none could
   be rotated.
+## Unreleased: `delete_sheet_pin` reports what it leaves unconnected (patch release)
+
+`delete_sheet_pin` still removes only the pin. Its result gains three fields:
+`dangling_wires`, the wires and buses whose end the pin held and that now end on
+nothing there; `unconnected_labels`, the labels that sat directly on the pin; and
+`child_sheet`, whose `has_matching_label` says whether the child still has a
+hierarchical label of that name. `has_matching_label` is null, with an `error`,
+when the child sheet could not be read.
 
 ## Unreleased: omitted rectangular symbol pin coordinates are distributed (patch release)
 
