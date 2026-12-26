@@ -115,7 +115,7 @@ pub fn tools() -> Vec<ToolDef> {
                     "schematic": { "type": "string" },
                     "sheet_name": { "type": "string", "description": "Current Sheetname to look up" },
                     "new_name": { "type": "string" },
-                    "new_file": { "type": "string" },
+                    "new_file": { "type": "string", "description": "Existing .kicad_sch file to point the sheet at, relative to the folder of `schematic`" },
                     "x": { "type": "number" }, "y": { "type": "number" },
                     "width": { "type": "number", "exclusiveMinimum": 0 }, "height": { "type": "number", "exclusiveMinimum": 0 },
                     "project_name": { "type": "string", "description": PROJECT_NAME_DESC }
@@ -1285,6 +1285,25 @@ async fn handle_edit_sheet(args: &Value, _ctx: &ToolContext) -> anyhow::Result<C
         Ok(height) => height,
         Err(error) => return Ok(error),
     };
+
+    if let Some(new_file) = opt_str(args, "new_file") {
+        // KiCad reads the path from the parent sheet's folder, and opens an
+        // empty sheet when nothing is there.
+        let child_path = parent_dir(&sch_path).join(new_file);
+        if !child_path.is_file() {
+            return Ok(CallToolResult::error_kind(
+                ToolErrorKind::FileNotFound {
+                    path: child_path.display().to_string(),
+                },
+                format!(
+                    "new_file '{new_file}' does not name an existing file: {} was not found. \
+                     The path is relative to the folder of the schematic holding the sheet. \
+                     Nothing was changed.",
+                    child_path.display()
+                ),
+            ));
+        }
+    }
 
     let before = read_consistent(&sch_path)?;
     let mut sch = cse::Schematic::load(&sch_path)?;
@@ -2841,6 +2860,57 @@ mod tests {
         let renamed = parent.sheets.by_name("Renamed").unwrap();
         assert_eq!(renamed.width, 100.0);
         assert_eq!(renamed.height, 60.0);
+    }
+
+    /// KiCad reads a sheet's file relative to the folder of the sheet that
+    /// places it, so a file found only from the project folder is missing.
+    #[tokio::test]
+    async fn edit_sheet_refuses_a_new_file_missing_from_the_parents_folder() {
+        let tmp = TempDir::new().unwrap();
+        let ctx = test_ctx();
+        let folder = tmp.path().join("sheets");
+        std::fs::create_dir(&folder).unwrap();
+        let parent = blank_schematic(&folder, "parent.kicad_sch");
+        blank_schematic(&folder, "beside.kicad_sch");
+        blank_schematic(tmp.path(), "above.kicad_sch");
+        handle_add_hierarchical_sheet(
+            &json!({ "schematic": parent, "sheet_file": "amp.kicad_sch", "sheet_name": "Amp" }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+
+        let before = std::fs::read_to_string(&parent).unwrap();
+        for new_file in ["typo.kicad_sch", "above.kicad_sch", "."] {
+            let result = handle_edit_sheet(
+                &json!({ "schematic": parent, "sheet_name": "Amp", "new_name": "Renamed",
+                         "new_file": new_file }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+            assert!(result.is_error, "{new_file:?} was accepted");
+            assert_eq!(
+                result_json(&result)["error"]["kind"],
+                json!("file_not_found")
+            );
+            assert_eq!(
+                std::fs::read_to_string(&parent).unwrap(),
+                before,
+                "{new_file:?}"
+            );
+        }
+        for new_file in ["beside.kicad_sch", "../above.kicad_sch"] {
+            let result = handle_edit_sheet(
+                &json!({ "schematic": parent, "sheet_name": "Amp", "new_file": new_file }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+            assert!(!result.is_error, "{new_file}: {result:?}");
+            let saved = cse::Schematic::load(&parent).unwrap();
+            assert_eq!(saved.sheets.by_name("Amp").unwrap().file(), new_file);
+        }
     }
 
     #[tokio::test]
