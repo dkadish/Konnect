@@ -359,6 +359,10 @@ set_footprint_metadata(
   renumber one or every matching direct-child pad atomically.
 - Use `edit_footprint_pad` with `zone_connect` (`solid`, `thermal`, `none`) to
   override how zones connect to one pad, or `inherited` to remove the override.
+- Use `edit_footprint_pad` with `chamfer_corners`, `chamfer_ratio`,
+  `roundrect_rratio` or `rotation` to change a pad's corners or angle. Pass
+  `pads=[{pad_number, ...}, ...]` to edit several pads in one call: all edits are
+  written or none, so prefer it for renumbering or mirroring a pad row.
 
 ### Existing Footprint 3D Models
 

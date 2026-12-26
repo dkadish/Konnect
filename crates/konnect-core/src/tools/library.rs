@@ -85,6 +85,70 @@ fn pin_item_schema(type_desc: &str, require_xy: bool) -> serde_json::Value {
     })
 }
 
+/// The arguments of one pad edit, shared by `edit_footprint_pad`'s top level
+/// and the items of its `pads` array.
+fn pad_edit_properties() -> serde_json::Value {
+    json!({
+        "pad_number": { "type": "string", "description": "Pad number to edit" },
+        "new_number": { "type": "string", "description": "New pad number (optional; duplicate destination numbers are allowed)" },
+        "match_all": { "type": "boolean", "description": "Edit every direct-child pad with pad_number instead of only the first match", "default": false },
+        "x": { "type": "number", "description": "New X position in mm (optional)" },
+        "y": { "type": "number", "description": "New Y position in mm (optional)" },
+        "rotation": { "type": "number", "description": "New pad rotation in degrees, counter-clockwise (optional)" },
+        "width": { "type": "number", "description": "New pad width in mm (optional)" },
+        "height": { "type": "number", "description": "New pad height in mm (optional)" },
+        "shape": {
+            "type": "string",
+            "enum": ["circle", "rect", "oval", "roundrect"],
+            "description": "New standard pad shape (optional). roundrect gets a valid default corner ratio when needed."
+        },
+        "roundrect_rratio": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 0.5,
+            "description": "New corner radius as a ratio of the pad's shorter side (0..0.5, optional). The pad must be a roundrect, or become one with shape='roundrect'."
+        },
+        "chamfer_corners": {
+            "type": "array",
+            "items": { "type": "string", "enum": PAD_CHAMFER_CORNERS },
+            "description": "The complete new set of chamfered corners, named as seen before the pad's rotation (optional). [] removes the chamfer. The pad must be a roundrect, or become one with shape='roundrect'; use roundrect_rratio=0 to keep the other corners square."
+        },
+        "chamfer_ratio": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "maximum": 0.5,
+            "description": "New chamfer size as a ratio of the pad's shorter side (above 0, up to 0.5; optional). A pad that gets its first chamfer without one uses 0.2."
+        },
+        "drill": { "type": "number", "description": "New drill diameter in mm (optional)" },
+        "zone_connect": {
+            "type": "string",
+            "enum": ["inherited", "solid", "thermal", "none"],
+            "description": "How copper zones connect to this pad (optional; omit it to leave the pad as it is). 'solid', 'thermal' and 'none' write the pad's own override; 'inherited' removes it so the pad follows its footprint and zone settings."
+        }
+    })
+}
+
+fn edit_footprint_pad_schema() -> serde_json::Value {
+    let mut properties = pad_edit_properties();
+    properties["footprint_path"] =
+        json!({ "type": "string", "description": "Path to .kicad_mod file" });
+    properties["pads"] = json!({
+        "type": "array",
+        "minItems": 1,
+        "description": "Edit several pads in one call, instead of pad_number and the arguments beside it. Every pad_number is looked up in the file as it was before the call, so numbers and positions can be swapped. A pad may be selected only once.",
+        "items": {
+            "type": "object",
+            "properties": pad_edit_properties(),
+            "required": ["pad_number"]
+        }
+    });
+    json!({
+        "type": "object",
+        "properties": properties,
+        "required": ["footprint_path"]
+    })
+}
+
 pub fn tools() -> Vec<ToolDef> {
     let mut tools = vec![
         tool!(
@@ -151,32 +215,11 @@ pub fn tools() -> Vec<ToolDef> {
         ),
         tool!(
             "edit_footprint_pad",
-            "Edit the size, shape, position, drill, or zone connection of a pad in an existing .kicad_mod footprint file.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "footprint_path": { "type": "string", "description": "Path to .kicad_mod file" },
-                    "pad_number": { "type": "string", "description": "Pad number to edit" },
-                    "new_number": { "type": "string", "description": "New pad number (optional; duplicate destination numbers are allowed)" },
-                    "match_all": { "type": "boolean", "description": "Edit every direct-child pad with pad_number instead of only the first match", "default": false },
-                    "x": { "type": "number", "description": "New X position in mm (optional)" },
-                    "y": { "type": "number", "description": "New Y position in mm (optional)" },
-                    "width": { "type": "number", "description": "New pad width in mm (optional)" },
-                    "height": { "type": "number", "description": "New pad height in mm (optional)" },
-                    "shape": {
-                        "type": "string",
-                        "enum": ["circle", "rect", "oval", "roundrect"],
-                        "description": "New standard pad shape (optional). roundrect gets a valid default corner ratio when needed."
-                    },
-                    "drill": { "type": "number", "description": "New drill diameter in mm (optional)" },
-                    "zone_connect": {
-                        "type": "string",
-                        "enum": ["inherited", "solid", "thermal", "none"],
-                        "description": "How copper zones connect to this pad (optional; omit it to leave the pad as it is). 'solid', 'thermal' and 'none' write the pad's own override; 'inherited' removes it so the pad follows its footprint and zone settings."
-                    }
-                },
-                "required": ["footprint_path", "pad_number"]
-            }),
+            "Edit the size, shape, chamfer, corner radius, position, rotation, drill, or zone \
+             connection of pads in an existing .kicad_mod footprint file. Give pad_number and the \
+             changes for one pad, or `pads` to edit several at once: either all edits are written \
+             or none.",
+            edit_footprint_pad_schema(),
             |args, ctx| async move { handle_edit_footprint_pad(args, ctx).await }
         ),
         tool!(
@@ -900,83 +943,271 @@ fn validate_footprint_pad_items(pads: &[serde_json::Value]) -> Result<(), CallTo
     Ok(())
 }
 
+/// Corners a pad can chamfer, in the order KiCad writes them.
+const PAD_CHAMFER_CORNERS: [&str; 4] = ["top_left", "top_right", "bottom_left", "bottom_right"];
+
+/// Chamfer ratio for a pad that gets its first chamfer without one.
+const DEFAULT_PAD_CHAMFER_RATIO: f64 = 0.2;
+
+/// One pad edit: the top-level arguments of `edit_footprint_pad`, or one item
+/// of its `pads` array.
+struct PadEdit<'a> {
+    args: &'a serde_json::Value,
+    /// Prefix that names this edit's arguments in an error.
+    path: String,
+    pad_number: &'a str,
+    new_number: Option<&'a str>,
+    match_all: bool,
+    shape: Option<&'a str>,
+    zone_connect: Option<PadZoneConnect>,
+    rotation: Option<f64>,
+    roundrect_rratio: Option<f64>,
+    chamfer_ratio: Option<f64>,
+    chamfer_corners: Option<Vec<&'static str>>,
+}
+
+impl<'a> PadEdit<'a> {
+    fn parse(args: &'a serde_json::Value, path: String) -> Result<Self, CallToolResult> {
+        let invalid =
+            |key: &str, reason: String| invalid_library_argument(&format!("{path}{key}"), reason);
+        let number = |key: &str| match args.get(key) {
+            None | Some(serde_json::Value::Null) => Ok(None),
+            Some(value) => match value.as_f64() {
+                Some(value) => Ok(Some(value)),
+                None => Err(invalid(key, "must be a number when supplied".to_string())),
+            },
+        };
+
+        let Some(pad_number) = args["pad_number"].as_str() else {
+            return Err(invalid("pad_number", "missing or not a string".to_string()));
+        };
+        let new_number = match args.get("new_number") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(value) => match value.as_str() {
+                Some(number) => Some(number),
+                None => {
+                    return Err(invalid(
+                        "new_number",
+                        "must be a string when supplied".to_string(),
+                    ))
+                }
+            },
+        };
+        let match_all = match args.get("match_all") {
+            None | Some(serde_json::Value::Null) => false,
+            Some(value) => match value.as_bool() {
+                Some(match_all) => match_all,
+                None => {
+                    return Err(invalid(
+                        "match_all",
+                        "must be a boolean when supplied".to_string(),
+                    ))
+                }
+            },
+        };
+        let shape = match args.get("shape") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(value) => match value.as_str() {
+                Some(shape) if matches!(shape, "circle" | "rect" | "oval" | "roundrect") => {
+                    Some(shape)
+                }
+                Some(shape) => {
+                    return Err(invalid(
+                        "shape",
+                        format!(
+                            "unsupported standard shape '{shape}'; expected circle, rect, oval, or roundrect"
+                        ),
+                    ))
+                }
+                None => return Err(invalid("shape", "must be a string when supplied".to_string())),
+            },
+        };
+        // Omission leaves the pad as it is; null is not a value the schema accepts, so it is refused here too.
+        let zone_connect = match args.get("zone_connect") {
+            None => None,
+            Some(value) => match value.as_str() {
+                Some(name) => match PadZoneConnect::parse(name) {
+                    Some(zone_connect) => Some(zone_connect),
+                    None => {
+                        return Err(invalid(
+                            "zone_connect",
+                            format!(
+                                "unsupported zone connection '{name}'; expected inherited, solid, thermal, or none"
+                            ),
+                        ))
+                    }
+                },
+                None => {
+                    return Err(invalid("zone_connect", "must be a string when supplied".to_string()))
+                }
+            },
+        };
+        let roundrect_rratio = number("roundrect_rratio")?;
+        if roundrect_rratio.is_some_and(|ratio| !(0.0..=0.5).contains(&ratio)) {
+            return Err(invalid(
+                "roundrect_rratio",
+                "must be between 0 and 0.5".to_string(),
+            ));
+        }
+        let chamfer_ratio = number("chamfer_ratio")?;
+        if chamfer_ratio.is_some_and(|ratio| ratio <= 0.0 || ratio > 0.5) {
+            return Err(invalid(
+                "chamfer_ratio",
+                "must be above 0 and at most 0.5; pass chamfer_corners=[] to remove the chamfer"
+                    .to_string(),
+            ));
+        }
+        let chamfer_corners = match args.get("chamfer_corners") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(value) => {
+                let requested: Option<Vec<&str>> = value
+                    .as_array()
+                    .and_then(|corners| corners.iter().map(|corner| corner.as_str()).collect());
+                match requested {
+                    Some(corners) if corners.iter().all(|c| PAD_CHAMFER_CORNERS.contains(c)) => {
+                        Some(
+                            PAD_CHAMFER_CORNERS
+                                .into_iter()
+                                .filter(|corner| corners.contains(corner))
+                                .collect::<Vec<_>>(),
+                        )
+                    }
+                    _ => {
+                        return Err(invalid(
+                            "chamfer_corners",
+                            format!("must be an array of: {}", PAD_CHAMFER_CORNERS.join(", ")),
+                        ))
+                    }
+                }
+            }
+        };
+        if chamfer_ratio.is_some() && chamfer_corners.as_ref().is_some_and(Vec::is_empty) {
+            return Err(invalid(
+                "chamfer_ratio",
+                "cannot be combined with an empty chamfer_corners".to_string(),
+            ));
+        }
+        let rotation = number("rotation")?;
+        Ok(Self {
+            args,
+            pad_number,
+            new_number,
+            match_all,
+            shape,
+            zone_connect,
+            rotation,
+            roundrect_rratio,
+            chamfer_ratio,
+            chamfer_corners,
+            path,
+        })
+    }
+
+    fn apply(&self, pad_block: &str) -> Result<String, CallToolResult> {
+        let invalid = |key: &str, reason: String| {
+            invalid_library_argument(&format!("{}{key}", self.path), reason)
+        };
+
+        let mut edited =
+            edit_footprint_pad_block(pad_block, self.args, self.new_number, self.shape)
+                .map_err(|reason| invalid("shape", reason))?;
+        if let Some(rotation) = self.rotation {
+            edited = set_pad_rotation(edited, rotation)
+                .ok_or_else(|| invalid("rotation", "pad has no valid (at …)".to_string()))?;
+        }
+
+        let corner_field = if self.chamfer_corners.is_some() {
+            Some("chamfer_corners")
+        } else if self.chamfer_ratio.is_some() {
+            Some("chamfer_ratio")
+        } else {
+            self.roundrect_rratio.map(|_| "roundrect_rratio")
+        };
+        if let Some(field) = corner_field {
+            let shape = pad_shape_range(&edited).map_or("", |(start, end)| &edited[start..end]);
+            if shape != "roundrect" {
+                return Err(invalid(
+                    field,
+                    format!(
+                        "pad '{}' is a {shape} pad; pass shape='roundrect' as well",
+                        self.pad_number
+                    ),
+                ));
+            }
+        }
+        if let Some(ratio) = self.roundrect_rratio {
+            edited = set_pad_corner_child(edited, "roundrect_rratio", Some(fmt_f64(ratio)));
+        }
+        if self.chamfer_corners.is_some() || self.chamfer_ratio.is_some() {
+            // From the pad as it was: a shape change drops its chamfer.
+            let (old_ratio, old_corners) = pad_chamfer(pad_block);
+            let corners = self.chamfer_corners.clone().unwrap_or(old_corners);
+            if corners.is_empty() && self.chamfer_ratio.is_some() {
+                return Err(invalid(
+                    "chamfer_ratio",
+                    format!(
+                        "pad '{}' has no chamfered corners; pass chamfer_corners as well",
+                        self.pad_number
+                    ),
+                ));
+            }
+            let ratio = self
+                .chamfer_ratio
+                .or(old_ratio.filter(|ratio| *ratio > 0.0))
+                .unwrap_or(DEFAULT_PAD_CHAMFER_RATIO);
+            let chamfered = !corners.is_empty();
+            edited =
+                set_pad_corner_child(edited, "chamfer_ratio", chamfered.then(|| fmt_f64(ratio)));
+            edited = set_pad_corner_child(edited, "chamfer", chamfered.then(|| corners.join(" ")));
+        }
+
+        if let Some(zone_connect) = self.zone_connect {
+            edited = set_pad_zone_connect(edited, zone_connect);
+        }
+        Ok(edited)
+    }
+}
+
 async fn handle_edit_footprint_pad(
     args: &serde_json::Value,
     _ctx: &ToolContext,
 ) -> anyhow::Result<CallToolResult> {
     let path = get_path(args, "footprint_path")?;
-    let pad_number = match require_str(args, "pad_number") {
-        Ok(v) => v,
-        Err(e) => return Ok(e),
-    };
-    let new_number = match args.get("new_number") {
+    let batch = match args.get("pads") {
         None | Some(serde_json::Value::Null) => None,
-        Some(value) => match value.as_str() {
-            Some(number) => Some(number),
-            None => {
+        Some(value) => match value.as_array() {
+            Some(pads) if !pads.is_empty() => Some(pads),
+            _ => {
                 return Ok(invalid_library_argument(
-                    "new_number",
-                    "must be a string when supplied",
+                    "pads",
+                    "must be a non-empty array when supplied",
                 ))
             }
         },
     };
-    let match_all = match args.get("match_all") {
-        None | Some(serde_json::Value::Null) => false,
-        Some(value) => match value.as_bool() {
-            Some(match_all) => match_all,
-            None => {
+    let parsed = match batch {
+        None => PadEdit::parse(args, String::new()).map(|edit| vec![edit]),
+        Some(pads) => {
+            let edit_properties = pad_edit_properties();
+            let beside = args.as_object().and_then(|args| {
+                args.iter()
+                    .find(|(key, value)| !value.is_null() && edit_properties.get(key).is_some())
+            });
+            if let Some((key, _)) = beside {
                 return Ok(invalid_library_argument(
-                    "match_all",
-                    "must be a boolean when supplied",
-                ))
+                    key,
+                    "cannot be combined with pads; put it in each item of pads",
+                ));
             }
-        },
+            pads.iter()
+                .enumerate()
+                .map(|(index, pad)| PadEdit::parse(pad, format!("pads[{index}].")))
+                .collect()
+        }
     };
-    let shape = match args.get("shape") {
-        None | Some(serde_json::Value::Null) => None,
-        Some(value) => match value.as_str() {
-            Some(shape) if matches!(shape, "circle" | "rect" | "oval" | "roundrect") => {
-                Some(shape)
-            }
-            Some(shape) => {
-                return Ok(invalid_library_argument(
-                    "shape",
-                    format!(
-                        "unsupported standard shape '{shape}'; expected circle, rect, oval, or roundrect"
-                    ),
-                ))
-            }
-            None => {
-                return Ok(invalid_library_argument(
-                    "shape",
-                    "must be a string when supplied",
-                ))
-            }
-        },
-    };
-    // Omission leaves the pad as it is; null is not a value the schema accepts, so it is refused here too.
-    let zone_connect = match args.get("zone_connect") {
-        None => None,
-        Some(value) => match value.as_str() {
-            Some(name) => match PadZoneConnect::parse(name) {
-                Some(zone_connect) => Some(zone_connect),
-                None => {
-                    return Ok(invalid_library_argument(
-                        "zone_connect",
-                        format!(
-                            "unsupported zone connection '{name}'; expected inherited, solid, thermal, or none"
-                        ),
-                    ))
-                }
-            },
-            None => {
-                return Ok(invalid_library_argument(
-                    "zone_connect",
-                    "must be a string when supplied",
-                ))
-            }
-        },
+    let pad_edits = match parsed {
+        Ok(pad_edits) => pad_edits,
+        Err(error) => return Ok(error),
     };
 
     let content = read_consistent(&path)?;
@@ -996,67 +1227,210 @@ async fn handle_edit_footprint_pad(
         }
     }
 
-    let mut edits = Vec::new();
-    let mut matched_count = 0usize;
-    let mut observed_zone_connects = Vec::new();
+    let mut pads = Vec::new();
     for (start, end) in find_direct_child_blocks(&content, "footprint") {
-        let block = &content[start..end];
-        let Ok(node) = parse_sexp(block) else {
+        let Ok(node) = parse_sexp(&content[start..end]) else {
             return Ok(invalid_library_argument(
                 "footprint_path",
                 "footprint contains a malformed direct child",
             ));
         };
-        if node.head() != Some("pad") || node.get(1).and_then(SexpNode::as_str) != Some(pad_number)
-        {
-            continue;
-        }
-
-        matched_count += 1;
-        let mut edited = match edit_footprint_pad_block(block, args, new_number, shape) {
-            Ok(edited) => edited,
-            Err(reason) => return Ok(invalid_library_argument("shape", reason)),
-        };
-        if let Some(zone_connect) = zone_connect {
-            edited = set_pad_zone_connect(edited, zone_connect);
-            observed_zone_connects.push(
-                PadZoneConnect::of_pad(&edited).map_or("unrecognized", PadZoneConnect::as_str),
-            );
-        }
-        edits.push(SexpEdit::replace(start, end, edited));
-        if !match_all {
-            break;
+        if node.head() == Some("pad") {
+            pads.push((start, end, node));
         }
     }
 
-    if matched_count == 0 {
-        return Ok(invalid_library_argument(
-            "pad_number",
-            format!("pad '{pad_number}' was not found"),
-        ));
+    let mut edits = Vec::new();
+    let mut claimed = std::collections::HashSet::new();
+    let mut observed_pads = Vec::new();
+    let mut observed_zone_connects = Vec::new();
+    for pad_edit in &pad_edits {
+        let matches = pads
+            .iter()
+            .filter(|(_, _, node)| {
+                node.get(1).and_then(SexpNode::as_str) == Some(pad_edit.pad_number)
+            })
+            .take(if pad_edit.match_all { usize::MAX } else { 1 });
+        let mut matched = false;
+        for &(start, end, _) in matches {
+            matched = true;
+            if !claimed.insert(start) {
+                return Ok(invalid_library_argument(
+                    &format!("{}pad_number", pad_edit.path),
+                    format!(
+                        "pad '{}' is already edited by an earlier item of pads",
+                        pad_edit.pad_number
+                    ),
+                ));
+            }
+            let edited = match pad_edit.apply(&content[start..end]) {
+                Ok(edited) => edited,
+                Err(error) => return Ok(error),
+            };
+            if pad_edit.zone_connect.is_some() {
+                observed_zone_connects.push(
+                    PadZoneConnect::of_pad(&edited).map_or("unrecognized", PadZoneConnect::as_str),
+                );
+            }
+            observed_pads.push(footprint_pad_json(&edited));
+            edits.push(SexpEdit::replace(start, end, edited));
+        }
+        if !matched {
+            return Ok(invalid_library_argument(
+                &format!("{}pad_number", pad_edit.path),
+                format!("pad '{}' was not found", pad_edit.pad_number),
+            ));
+        }
     }
 
+    let updated_count = edits.len();
     let new_content = apply_edits(content.clone(), edits);
     write_atomic_if_unchanged(&path, &content, &new_content)?;
 
     let mut response = json!({
         "success": true,
-        "pad": pad_number,
-        "shape": shape,
-        "matched_count": matched_count,
-        "updated_count": matched_count
+        "matched_count": updated_count,
+        "updated_count": updated_count,
+        // Read off the pads as written, not echoed from the request.
+        "pads": observed_pads
     });
-    // Read off the pads as written, not echoed from the request.
-    observed_zone_connects.dedup();
-    match observed_zone_connects.as_slice() {
-        [] => {}
-        [observed] => response["zone_connect"] = json!(observed),
-        disagreeing => response["zone_connect"] = json!(disagreeing),
+    if let (None, [pad_edit]) = (batch, pad_edits.as_slice()) {
+        response["pad"] = json!(pad_edit.pad_number);
+        response["shape"] = json!(pad_edit.shape);
+        observed_zone_connects.dedup();
+        match observed_zone_connects.as_slice() {
+            [] => {}
+            [observed] => response["zone_connect"] = json!(observed),
+            disagreeing => response["zone_connect"] = json!(disagreeing),
+        }
     }
 
     Ok(CallToolResult::text(
         serde_json::to_string(&response).unwrap(),
     ))
+}
+
+/// The editable properties a pad block carries.
+fn footprint_pad_json(pad_block: &str) -> serde_json::Value {
+    let Ok(pad) = parse_sexp(pad_block) else {
+        return serde_json::Value::Null;
+    };
+    let value = |tag: &str, index: usize| pad.find(tag).and_then(|node| node.get_f64(index));
+    let mut observed = json!({
+        "number": pad.get(1).and_then(SexpNode::as_str),
+        "shape": pad.get(3).and_then(SexpNode::as_str),
+        "x": value("at", 1),
+        "y": value("at", 2),
+        "rotation": value("at", 3).unwrap_or(0.0),
+        "width": value("size", 1),
+        "height": value("size", 2),
+        "zone_connect": PadZoneConnect::of_pad(pad_block)
+            .map_or("unrecognized", PadZoneConnect::as_str)
+    });
+    if let Some(ratio) = value("roundrect_rratio", 1) {
+        observed["roundrect_rratio"] = json!(ratio);
+    }
+    if let (Some(ratio), corners) = pad_chamfer(pad_block) {
+        observed["chamfer_ratio"] = json!(ratio);
+        observed["chamfer_corners"] = json!(corners);
+    }
+    observed
+}
+
+/// A pad's chamfer ratio and corners, as written in its block.
+fn pad_chamfer(pad_block: &str) -> (Option<f64>, Vec<&'static str>) {
+    let Ok(pad) = parse_sexp(pad_block) else {
+        return (None, Vec::new());
+    };
+    let corners = pad.find("chamfer").map_or_else(Vec::new, |chamfer| {
+        let written: Vec<_> = chamfer
+            .children()
+            .unwrap_or_default()
+            .iter()
+            .skip(1)
+            .filter_map(SexpNode::as_str)
+            .collect();
+        PAD_CHAMFER_CORNERS
+            .into_iter()
+            .filter(|corner| written.contains(corner))
+            .collect()
+    });
+    (pad.find_f64("chamfer_ratio"), corners)
+}
+
+/// Set the third value of a pad's `(at X Y [ANGLE])`. KiCad leaves out an
+/// angle of 0.
+fn set_pad_rotation(pad_block: String, rotation: f64) -> Option<String> {
+    let (start, end) = find_direct_child_blocks(&pad_block, "pad")
+        .into_iter()
+        .find(|&(start, end)| {
+            parse_sexp(&pad_block[start..end]).is_ok_and(|child| child.head() == Some("at"))
+        })?;
+    let at = parse_sexp(&pad_block[start..end]).ok()?;
+    let (x, y) = (at.get(1)?.as_str()?, at.get(2)?.as_str()?);
+    let angle = match fmt_f64(rotation.rem_euclid(360.0)).as_str() {
+        "0" | "360" => String::new(),
+        angle => format!(" {angle}"),
+    };
+    let replacement = format!("(at {x} {y}{angle})");
+    Some(apply_edits(
+        pad_block,
+        vec![SexpEdit::replace(start, end, replacement)],
+    ))
+}
+
+/// Pad children KiCad writes before the chamfer, last three in this order. A
+/// new `roundrect_rratio`, `chamfer_ratio` or `chamfer` goes after the last of
+/// those that precede it, which is where KiCad itself would write it.
+const PAD_CHILDREN_THROUGH_CHAMFER: &[&str] = &[
+    "at",
+    "size",
+    "rect_delta",
+    "drill",
+    "property",
+    "layers",
+    "remove_unused_layers",
+    "keep_end_layers",
+    "zone_layer_connections",
+    "roundrect_rratio",
+    "chamfer_ratio",
+    "chamfer",
+];
+
+/// Write `(tag value)` into a pad, or remove it when `value` is `None`.
+fn set_pad_corner_child(pad_block: String, tag: &str, value: Option<String>) -> String {
+    let children: Vec<(usize, usize, String)> = find_direct_child_blocks(&pad_block, "pad")
+        .into_iter()
+        .filter_map(|(start, end)| {
+            let child = parse_sexp(&pad_block[start..end]).ok()?;
+            Some((start, end, child.head()?.to_string()))
+        })
+        .collect();
+    let existing = children.iter().find(|(_, _, head)| head == tag);
+    let edit = match (value, existing) {
+        (Some(value), Some(&(start, end, _))) => {
+            SexpEdit::replace(start, end, format!("({tag} {value})"))
+        }
+        (Some(value), None) => {
+            let preceding = PAD_CHILDREN_THROUGH_CHAMFER
+                .iter()
+                .take_while(|head| **head != tag)
+                .collect::<Vec<_>>();
+            let Some(&(start, end, _)) = children
+                .iter()
+                .rfind(|(_, _, head)| preceding.contains(&&head.as_str()))
+            else {
+                return pad_block;
+            };
+            let separator = &pad_block[leading_whitespace_start(&pad_block, start)..start];
+            SexpEdit::insert(end, format!("{separator}({tag} {value})"))
+        }
+        (None, Some(&(start, end, _))) => {
+            SexpEdit::delete(leading_whitespace_start(&pad_block, start), end)
+        }
+        (None, None) => return pad_block,
+    };
+    apply_edits(pad_block, vec![edit])
 }
 
 /// A pad's `(zone_connect N)` override. The numbers are KiCad's
@@ -1266,7 +1640,10 @@ fn remove_pad_shape_children(pad_block: String, keep_roundrect_ratio: bool) -> S
             _ => false,
         };
         if remove {
-            edits.push(SexpEdit::delete(start, end));
+            edits.push(SexpEdit::delete(
+                leading_whitespace_start(&pad_block, start),
+                end,
+            ));
         }
     }
     apply_edits(pad_block, edits)
@@ -1303,15 +1680,7 @@ fn edit_footprint_pad_block(
         let is_roundrect = shape == "roundrect";
         new_pad = remove_pad_shape_children(new_pad, is_roundrect);
         if is_roundrect && !has_direct_pad_child(&new_pad, "roundrect_rratio") {
-            let insert_at = new_pad
-                .rfind(')')
-                .ok_or_else(|| "pad block has no closing parenthesis".to_string())?;
-            let ratio = if new_pad.contains('\n') {
-                "\n    (roundrect_rratio 0.25)"
-            } else {
-                " (roundrect_rratio 0.25)"
-            };
-            new_pad.insert_str(insert_at, ratio);
+            new_pad = set_pad_corner_child(new_pad, "roundrect_rratio", Some("0.25".to_string()));
         }
     }
 
@@ -6275,9 +6644,10 @@ mod tests {
             properties["zone_connect"]["enum"],
             json!(["inherited", "solid", "thermal", "none"])
         );
+        assert_eq!(tool.input_schema["required"], json!(["footprint_path"]));
         assert_eq!(
-            tool.input_schema["required"],
-            json!(["footprint_path", "pad_number"])
+            properties["pads"]["items"]["required"],
+            json!(["pad_number"])
         );
     }
 
@@ -6460,6 +6830,171 @@ mod tests {
             assert_eq!(output["error"]["kind"], "invalid_argument");
             assert_eq!(output["error"]["field"], "zone_connect");
             assert_eq!(std::fs::read_to_string(&path).unwrap(), ZONE_CONNECT_SOLID);
+        }
+    }
+
+    // KiCad 10.0.8 wrote both; provenance in
+    // tests/fixtures/pad_shapes_kicad10.README.md.
+    const PAD_SHAPES: &str = include_str!("../../tests/fixtures/pad_shapes_kicad10.kicad_mod");
+    const PAD_SHAPES_EDITED: &str =
+        include_str!("../../tests/fixtures/pad_shapes_edited_kicad10.kicad_mod");
+
+    /// Run `edit_footprint_pad` on a copy of `source`, returning the parsed
+    /// response, whether it was an error, and the file afterwards.
+    async fn edit_pads(
+        source: &str,
+        mut args: serde_json::Value,
+    ) -> (serde_json::Value, bool, String) {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("PadShapes.kicad_mod");
+        std::fs::write(&path, source).unwrap();
+        args["footprint_path"] = json!(path);
+        let result = handle_edit_footprint_pad(&args, &test_ctx()).await.unwrap();
+        (
+            serde_json::from_str(&result_text(&result)).unwrap(),
+            result.is_error,
+            std::fs::read_to_string(&path).unwrap(),
+        )
+    }
+
+    fn pad_shape_edits() -> serde_json::Value {
+        json!([
+            {"pad_number": "1", "x": 1.5, "chamfer_corners": ["top_right"]},
+            {"pad_number": "2", "roundrect_rratio": 0.1, "chamfer_ratio": 0.3,
+             "chamfer_corners": ["bottom_right", "bottom_left"]},
+            {"pad_number": "3", "rotation": 0, "shape": "roundrect", "roundrect_rratio": 0,
+             "chamfer_corners": ["top_left", "top_right"]},
+            {"pad_number": "4", "rotation": -315, "chamfer_corners": []}
+        ])
+    }
+
+    #[tokio::test]
+    async fn edit_footprint_pad_edits_several_pads_as_kicad_writes_them() {
+        for (source, kicad) in [
+            (PAD_SHAPES.to_string(), PAD_SHAPES_EDITED.to_string()),
+            (
+                PAD_SHAPES.replace('\n', "\r\n"),
+                PAD_SHAPES_EDITED.replace('\n', "\r\n"),
+            ),
+        ] {
+            let (output, is_error, after) =
+                edit_pads(&source, json!({"pads": pad_shape_edits()})).await;
+            assert!(!is_error, "{output}");
+            assert_eq!(output["updated_count"], 4);
+            assert_eq!(
+                output["pads"][1],
+                json!({"number": "2", "shape": "roundrect", "x": -1.5, "y": 1.0,
+                       "rotation": 0.0, "width": 1.2, "height": 0.6,
+                       "zone_connect": "inherited", "roundrect_rratio": 0.1,
+                       "chamfer_ratio": 0.3,
+                       "chamfer_corners": ["bottom_left", "bottom_right"]})
+            );
+            assert_eq!(output["pads"][3]["rotation"], 45.0);
+            assert_eq!(after, with_kicad_pads(&source, &kicad));
+        }
+    }
+
+    #[tokio::test]
+    async fn edit_footprint_pad_moves_a_chamfer_with_the_single_pad_arguments() {
+        let (output, is_error, after) = edit_pads(
+            PAD_SHAPES,
+            json!({"pad_number": "1", "chamfer_corners": ["bottom_right"]}),
+        )
+        .await;
+        assert!(!is_error, "{output}");
+        assert_eq!(output["pad"], "1");
+        assert_eq!(
+            output["pads"][0]["chamfer_corners"],
+            json!(["bottom_right"])
+        );
+        assert_eq!(
+            after,
+            PAD_SHAPES.replace("(chamfer top_left)", "(chamfer bottom_right)")
+        );
+
+        // Naming the shape again does not lose the chamfer's size.
+        let (output, _, after) = edit_pads(
+            PAD_SHAPES,
+            json!({"pad_number": "1", "shape": "roundrect", "chamfer_corners": ["top_right"]}),
+        )
+        .await;
+        assert_eq!(output["pads"][0]["chamfer_ratio"], 0.25);
+        assert_eq!(
+            after,
+            PAD_SHAPES.replace("(chamfer top_left)", "(chamfer top_right)")
+        );
+    }
+
+    #[tokio::test]
+    async fn edit_footprint_pad_looks_every_pad_up_before_editing_any() {
+        let (output, is_error, after) = edit_pads(
+            PAD_SHAPES,
+            json!({"pads": [{"pad_number": "1", "new_number": "5"},
+                            {"pad_number": "5", "new_number": "1"}]}),
+        )
+        .await;
+        assert!(!is_error, "{output}");
+        assert_eq!(
+            after,
+            PAD_SHAPES
+                .replace("(pad \"1\"", "(pad \"tmp\"")
+                .replace("(pad \"5\"", "(pad \"1\"")
+                .replace("(pad \"tmp\"", "(pad \"5\"")
+        );
+    }
+
+    #[tokio::test]
+    async fn edit_footprint_pad_applies_all_edits_or_none() {
+        // Every case but the first few starts with an edit that would succeed.
+        let good = json!({"pad_number": "1", "x": 9.0});
+        for (args, field) in [
+            (json!({}), "pad_number"),
+            (json!({"pads": []}), "pads"),
+            (json!({"pads": [good], "pad_number": "2"}), "pad_number"),
+            (json!({"pads": [good], "x": 1.0}), "x"),
+            (json!({"pads": [good, {"x": 1.0}]}), "pads[1].pad_number"),
+            (
+                json!({"pads": [good, {"pad_number": "99", "x": 1.0}]}),
+                "pads[1].pad_number",
+            ),
+            (
+                json!({"pads": [good, {"pad_number": "1", "y": 1.0}]}),
+                "pads[1].pad_number",
+            ),
+            (
+                json!({"pads": [good, {"pad_number": "5", "chamfer_corners": ["top_left"]}]}),
+                "pads[1].chamfer_corners",
+            ),
+            (
+                json!({"pads": [good, {"pad_number": "5", "roundrect_rratio": 0.1}]}),
+                "pads[1].roundrect_rratio",
+            ),
+            (
+                json!({"pads": [good, {"pad_number": "2", "chamfer_ratio": 0.1}]}),
+                "pads[1].chamfer_ratio",
+            ),
+            (
+                json!({"pads": [good, {"pad_number": "2", "chamfer_corners": ["left"]}]}),
+                "pads[1].chamfer_corners",
+            ),
+            (
+                json!({"pads": [good, {"pad_number": "2", "chamfer_ratio": 0.6}]}),
+                "pads[1].chamfer_ratio",
+            ),
+            (
+                json!({"pads": [good, {"pad_number": "2", "roundrect_rratio": -0.1}]}),
+                "pads[1].roundrect_rratio",
+            ),
+            (
+                json!({"pads": [good, {"pad_number": "2", "rotation": "90"}]}),
+                "pads[1].rotation",
+            ),
+        ] {
+            let (output, is_error, after) = edit_pads(PAD_SHAPES, args.clone()).await;
+            assert!(is_error, "{args}: {output}");
+            assert_eq!(output["error"]["kind"], "invalid_argument", "{args}");
+            assert_eq!(output["error"]["field"], field, "{args}: {output}");
+            assert_eq!(after, PAD_SHAPES, "{args}");
         }
     }
 
