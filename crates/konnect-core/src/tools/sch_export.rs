@@ -1593,12 +1593,14 @@ mod connectivity_edit_tests {
 /// the invocation rather than the design, and the obvious remedy — registering
 /// the library again — is the wrong one, so the case is worth naming.
 ///
-/// Returns `None` for a proven root or a loose schematic with no project
+/// The answer is the root named after the project, whichever root sheet places
+/// the file. Returns `None` for that root itself or a loose schematic with no project
 /// candidate. Unproven or ambiguous ownership is a structured conflict.
 fn owning_project_root(file: &Path) -> Result<Option<PathBuf>, crate::tools::SchematicTargetError> {
     Ok(
         crate::tools::resolve_schematic_ownership(file)?.and_then(|ownership| {
-            (!same_file(&ownership.root_schematic, file)).then_some(ownership.root_schematic)
+            let root = ownership.roots.into_iter().next()?;
+            (!same_file(&root, file)).then_some(root)
         }),
     )
 }
@@ -1722,6 +1724,24 @@ mod tests {
 
     fn blank(dir: &Path, name: &str) -> PathBuf {
         write(dir, name, &crate::tools::blank_schematic_template())
+    }
+
+    /// Only the root named after the project has a `.kicad_pro` beside it for
+    /// kicad-cli to find, and ERC on it covers every root sheet.
+    #[test]
+    fn a_sheet_under_another_root_resolves_to_the_root_named_after_the_project() {
+        use crate::tools::sheet_files::fixture;
+        let tmp = fixture::project();
+        fixture::add_second_root(tmp.path());
+        let main = tmp.path().join("demo.kicad_sch");
+        for file in ["own.kicad_sch", "other.kicad_sch"] {
+            assert_eq!(
+                owning_project_root(&tmp.path().join(file)).unwrap(),
+                Some(main.clone()),
+                "{file}"
+            );
+        }
+        assert_eq!(owning_project_root(&main).unwrap(), None);
     }
 
     #[test]

@@ -856,7 +856,7 @@ fn select_project(
     path: &Path,
     symbols: &[PlacedSymbol],
     requested: Option<&str>,
-) -> Result<(String, Option<std::path::PathBuf>), CallToolResult> {
+) -> Result<(String, Option<Vec<std::path::PathBuf>>), CallToolResult> {
     let named: Vec<String> = symbols
         .iter()
         .flat_map(|s| s.paths.iter().map(|p| p.project.clone()))
@@ -900,15 +900,15 @@ fn select_project(
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_default()
     });
-    let root_for = |project: &str| {
+    let roots_for = |project: &str| {
         owner
             .as_ref()
             .filter(|_| owner_stem.as_deref() == Some(project))
-            .map(|owner| owner.root_schematic.clone())
+            .map(|owner| owner.roots.clone())
     };
     if let Some(requested) = requested {
         return if named.iter().any(|n| n == requested) {
-            Ok((requested.to_string(), root_for(requested)))
+            Ok((requested.to_string(), roots_for(requested)))
         } else {
             Err(refuse(format!(
                 "'{requested}' is not among the projects named by {}'s instance records",
@@ -918,8 +918,8 @@ fn select_project(
     }
     match (owner_stem.as_deref(), named.len()) {
         (Some(stem), _) if named.iter().any(|n| n == stem) => {
-            let root = root_for(stem);
-            Ok((stem.to_string(), root))
+            let roots = roots_for(stem);
+            Ok((stem.to_string(), roots))
         }
         (Some(stem), _) => Err(refuse(format!(
             "the schematic belongs to project '{stem}' but its instance records name {named:?}"
@@ -932,19 +932,23 @@ fn select_project(
     }
 }
 
-/// Numbered instance references of `project` on every sheet of the tree
-/// under `root` except `target` itself, plus the files consulted. A sheet
+/// Numbered instance references of `project` on every sheet of the trees
+/// under `roots` except `target` itself, plus the files consulted. A sheet
 /// that cannot be read is skipped and named in the second list, so a caller
 /// knows which numbers stayed invisible.
 pub(crate) fn reserved_on_other_sheets(
-    root: &Path,
+    roots: &[std::path::PathBuf],
     target: &Path,
     project: &str,
 ) -> (Reserved, Vec<String>, Vec<String>) {
     let mut reserved = Reserved::new();
     let mut consulted = Vec::new();
     let mut unreadable = Vec::new();
-    let mut stack = vec![(root.to_path_buf(), 0usize)];
+    let mut stack: Vec<_> = roots
+        .iter()
+        .rev()
+        .map(|root| (root.clone(), 0usize))
+        .collect();
     let mut seen: BTreeSet<std::path::PathBuf> = BTreeSet::new();
     let canonical = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
     let target_canonical = canonical(target);
@@ -1095,12 +1099,12 @@ fn annotate_file_with_persistence(
             );
         }
     };
-    let (project, root) = match select_project(path, &before, options.project.as_deref()) {
+    let (project, roots) = match select_project(path, &before, options.project.as_deref()) {
         Ok(selected) => selected,
         Err(refusal) => return refusal,
     };
-    let (reserved, other_sheets, unreadable_sheets) = match &root {
-        Some(root) => reserved_on_other_sheets(root, path, &project),
+    let (reserved, other_sheets, unreadable_sheets) = match &roots {
+        Some(roots) => reserved_on_other_sheets(roots, path, &project),
         None => (Reserved::new(), Vec::new(), Vec::new()),
     };
     let plan = plan_annotation_reserving(&before, &project, &reserved, options.resolve_duplicates);
@@ -2191,7 +2195,7 @@ mod tests {
             "the root sheet owns R1: {root_numbers:?}"
         );
         let (reserved, consulted, unreadable) = reserved_on_other_sheets(
-            &dir.path().join("multichannel_mixer.kicad_sch"),
+            &[dir.path().join("multichannel_mixer.kicad_sch")],
             &child,
             "multichannel_mixer",
         );
@@ -2218,5 +2222,24 @@ mod tests {
             assigned.iter().all(|r| !root_numbers.contains(r)),
             "no number the root owns is handed out: {assigned:?}"
         );
+    }
+
+    /// References are unique over the whole project, so numbers used under
+    /// another root sheet are taken too.
+    #[test]
+    fn numbers_under_every_root_sheet_are_reserved() {
+        use crate::tools::sheet_files::fixture;
+        let tmp = fixture::project();
+        fixture::add_second_root(tmp.path());
+        for file in ["sub/mid.kicad_sch", "own.kicad_sch"] {
+            let path = tmp.path().join(file);
+            let symbols = parse_file(&path, &fixture::read(&path)).unwrap();
+            let (_, roots) = select_project(&path, &symbols, None).unwrap();
+            let (reserved, _, unreadable) =
+                reserved_on_other_sheets(&roots.unwrap(), &path, "demo");
+            assert!(unreadable.is_empty(), "{unreadable:?}");
+            assert!(reserved["R"].contains(&1), "{file}: {reserved:?}");
+            assert!(reserved["R"].contains(&40), "{file}: {reserved:?}");
+        }
     }
 }

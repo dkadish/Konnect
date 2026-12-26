@@ -2010,7 +2010,7 @@ pub struct SheetInstanceContext {
 /// One structurally proven project owner of a schematic file.
 ///
 /// Ownership is not inferred from directory ancestry alone. A child sheet is
-/// owned only when a candidate project's root schematic reaches it through
+/// owned only when one of a candidate project's root schematics reaches it through
 /// parsed `(sheet (property "Sheetfile" ...))` nodes. This is the authority
 /// bound for the ancestor walk: it may inspect every ancestor so deeply nested
 /// sheets continue to work, but an unrelated project can never win merely by
@@ -2018,7 +2018,11 @@ pub struct SheetInstanceContext {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SchematicOwnership {
     pub project_file: std::path::PathBuf,
+    /// The first of `roots` that is the schematic or places it.
     pub root_schematic: std::path::PathBuf,
+    /// Every root sheet of the project, the one named after it first.
+    pub roots: Vec<std::path::PathBuf>,
+    /// The schematic's hierarchy paths under all of `roots`.
     pub instance_paths: Vec<String>,
 }
 
@@ -2114,7 +2118,8 @@ impl SchematicTargetError {
 /// Resolve the unique project whose parsed sheet hierarchy owns `target`.
 ///
 /// Every ancestor `.kicad_pro` is a candidate, independently of whether its
-/// root can be read. Exactly one proven owner resolves normally; no candidates
+/// roots can be read: the schematic named after it, and any other KiCad 10
+/// lists under `schematic.top_level_sheets`. Exactly one proven owner resolves normally; no candidates
 /// means a loose schematic. Otherwise missing/incomplete hierarchy evidence,
 /// no owner, or multiple owners produce `conflict` with every candidate root.
 /// The walk has no arbitrary filesystem-depth bound: membership is the bound,
@@ -2159,55 +2164,46 @@ pub(crate) fn resolve_schematic_ownership(
         }
     }
 
-    let roots = project_files
-        .iter()
-        .map(|path| path.with_extension("kicad_sch"))
-        .collect::<Vec<_>>();
+    let mut candidates = Vec::new();
     let mut owners = Vec::new();
     let mut complete = true;
     for project_file in project_files {
-        let root_schematic = project_file.with_extension("kicad_sch");
-        let Ok(root) = konnect_schematic_editor::Schematic::load(&root_schematic) else {
-            complete = false;
-            continue;
-        };
-        let Some(root_uuid) = root.uuid.clone() else {
-            complete = false;
-            continue;
-        };
+        let (roots, all_listed) = project_roots(&project_file);
+        complete &= all_listed;
+        candidates.extend(roots.iter().cloned());
 
-        let mut instance_paths = Vec::new();
-        if same_schematic_document(&root_schematic, target) {
-            instance_paths.push(format!("/{root_uuid}"));
-        } else {
-            let mut suffix = Vec::new();
-            let mut stack = std::collections::HashSet::new();
-            complete &= collect_sheet_instance_paths(
-                &root_schematic,
-                target,
-                &mut suffix,
-                &mut stack,
-                0,
-                &root_uuid,
-                &mut instance_paths,
-            );
+        let mut reaching = None;
+        let mut instance_paths: Vec<String> = Vec::new();
+        for root_schematic in &roots {
+            let Some(root_uuid) = root_sheet_uuid(root_schematic) else {
+                complete = false;
+                continue;
+            };
+            let found = sheet_file_instance_paths(root_schematic, &root_uuid, target);
+            complete &= found.is_some();
+            let found = found.unwrap_or_default();
+            if !found.is_empty() && reaching.is_none() {
+                reaching = Some(root_schematic.clone());
+            }
+            instance_paths.extend(found);
         }
         instance_paths.sort();
         instance_paths.dedup();
-        if !instance_paths.is_empty() {
+        if let Some(root_schematic) = reaching {
             owners.push(SchematicOwnership {
                 project_file,
                 root_schematic,
+                roots,
                 instance_paths,
             });
         }
     }
 
     owners.sort_by(|left, right| left.root_schematic.cmp(&right.root_schematic));
-    if !roots.is_empty() && (owners.len() != 1 || !complete) {
+    if !candidates.is_empty() && (owners.len() != 1 || !complete) {
         return Err(SchematicTargetError::ProjectConflict {
             target: target.to_path_buf(),
-            roots,
+            roots: candidates,
         });
     }
     Ok(owners.pop())
@@ -2266,7 +2262,57 @@ fn collect_sheet_instance_paths(
     complete
 }
 
-fn same_schematic_document(left: &std::path::Path, right: &std::path::Path) -> bool {
+/// Every root sheet of a project: the schematic named after it, then any other
+/// that KiCad 10 lists and that exists, since a missing one places nothing.
+/// The flag is false when the list could not be read.
+pub(crate) fn project_roots(project_file: &std::path::Path) -> (Vec<std::path::PathBuf>, bool) {
+    let mut roots = vec![project_file.with_extension("kicad_sch")];
+    let Ok(listed) = sheet_files::root_sheets(project_file) else {
+        return (roots, false);
+    };
+    for root in listed {
+        if root.exists() && !same_schematic_document(&root, &roots[0]) {
+            roots.push(root);
+        }
+    }
+    (roots, true)
+}
+
+/// The UUID a root sheet's hierarchy paths start with.
+pub(crate) fn root_sheet_uuid(root_schematic: &std::path::Path) -> Option<String> {
+    konnect_schematic_editor::Schematic::load(root_schematic)
+        .ok()?
+        .uuid
+        .clone()
+}
+
+/// Every hierarchy path the root `root_schematic` gives `target`, sorted:
+/// its own when it is the target, otherwise one per placement. `None` when a sheet on the way cannot be read, so the
+/// set is not known to be complete.
+pub(crate) fn sheet_file_instance_paths(
+    root_schematic: &std::path::Path,
+    root_uuid: &str,
+    target: &std::path::Path,
+) -> Option<Vec<String>> {
+    if same_schematic_document(root_schematic, target) {
+        return Some(vec![format!("/{root_uuid}")]);
+    }
+    let mut found = Vec::new();
+    let complete = collect_sheet_instance_paths(
+        root_schematic,
+        target,
+        &mut Vec::new(),
+        &mut std::collections::HashSet::new(),
+        0,
+        root_uuid,
+        &mut found,
+    );
+    found.sort();
+    found.dedup();
+    complete.then_some(found)
+}
+
+pub(crate) fn same_schematic_document(left: &std::path::Path, right: &std::path::Path) -> bool {
     canonical_schematic_path(left) == canonical_schematic_path(right)
 }
 
@@ -2558,6 +2604,100 @@ pub(crate) mod schematic_target_tests {
                 "/5b9623a5-6d01-41fc-9865-e1bc779418c8/00000000-0000-0000-0000-00004b3a13a4",
             ]
         );
+    }
+
+    /// KiCad 10 lists further root sheets in the project file (#25).
+    #[test]
+    fn sheets_under_every_listed_root_belong_to_the_project() {
+        use sheet_files::fixture;
+        const MAIN: &str = "/d0dc0cde-fd00-4536-b512-b225e546d529";
+        const MID: &str = "5c0eb261-ed77-46f8-b89a-8b0c68833e04";
+        const STRIPS: [&str; 2] = [
+            "960dfe25-e6b4-4474-bf97-e779fae4b5e1",
+            "cec11030-6492-493f-9861-1e0342d636b0",
+        ];
+        let tmp = fixture::project();
+        let folder = tmp.path();
+        fixture::add_second_root(folder);
+        let other = format!("/{}", fixture::OTHER_ROOT);
+
+        for (file, root, paths) in [
+            ("demo.kicad_sch", "demo.kicad_sch", vec![MAIN.to_owned()]),
+            ("other.kicad_sch", "other.kicad_sch", vec![other.clone()]),
+            (
+                "own.kicad_sch",
+                "other.kicad_sch",
+                vec![format!("{other}/{MID}")],
+            ),
+            (
+                "sub/mid.kicad_sch",
+                "demo.kicad_sch",
+                vec![format!("{MAIN}/{MID}")],
+            ),
+            // One file under both roots still has one owner.
+            (
+                "strip.kicad_sch",
+                "demo.kicad_sch",
+                [other.as_str(), MAIN]
+                    .iter()
+                    .flat_map(|root| STRIPS.map(|strip| format!("{root}/{strip}")))
+                    .collect(),
+            ),
+        ] {
+            let owner = resolve_schematic_ownership(&folder.join(file))
+                .unwrap_or_else(|error| panic!("{file}: {error}"))
+                .unwrap();
+            assert_eq!(owner.project_file, folder.join("demo.kicad_pro"), "{file}");
+            assert!(
+                same_schematic_document(&owner.root_schematic, &folder.join(root)),
+                "{file}: {}",
+                owner.root_schematic.display()
+            );
+            assert_eq!(owner.instance_paths, paths, "{file}");
+        }
+    }
+
+    #[test]
+    fn a_sheet_no_listed_root_reaches_is_still_refused() {
+        use sheet_files::fixture;
+        let tmp = fixture::project();
+        let folder = tmp.path().canonicalize().unwrap();
+        fixture::add_second_root(&folder);
+        let stranger = folder.join("stranger.kicad_sch");
+        std::fs::copy(folder.join("strip.kicad_sch"), &stranger).unwrap();
+        let result = resolve_schematic_ownership(&stranger)
+            .unwrap_err()
+            .into_tool_result();
+        assert_conflict(
+            &result,
+            &folder,
+            &[
+                folder.join("demo.kicad_sch"),
+                folder.join("other.kicad_sch"),
+            ],
+        );
+    }
+
+    /// A stale entry places nothing, so it must not block the other sheets.
+    #[test]
+    fn a_listed_root_that_is_missing_does_not_block_the_project() {
+        use sheet_files::fixture;
+        let tmp = fixture::project();
+        fixture::list_second_root(tmp.path());
+        let owner = resolve_schematic_ownership(&tmp.path().join("sub/mid.kicad_sch"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(owner.instance_paths.len(), 1);
+    }
+
+    /// One that is there but unreadable may place the sheet too.
+    #[test]
+    fn a_listed_root_that_cannot_be_read_leaves_ownership_unproven() {
+        use sheet_files::fixture;
+        let tmp = fixture::project();
+        fixture::list_second_root(tmp.path());
+        std::fs::write(tmp.path().join("other.kicad_sch"), "(kicad_sch").unwrap();
+        assert!(resolve_schematic_ownership(&tmp.path().join("sub/mid.kicad_sch")).is_err());
     }
 
     #[test]
