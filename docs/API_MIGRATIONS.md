@@ -3,6 +3,20 @@
 Konnect's tool schemas are public API. This file records intentional argument
 removals and the supported replacement workflow.
 
+## Unreleased: footprint text keeps its `unlocked` setting (patch release)
+
+`update_footprints_from_library` accepts `(fp_text user ... (unlocked yes) ...)`
+instead of refusing the footprint. `unlocked` does not concern an item's lock:
+it is how KiCad's files say that text may be drawn upside down, and KiCad's IPC
+carries the inverse as `TextAttributes.keep_upright`.
+
+Footprint text placed or refreshed over IPC used to be sent with
+`keep_upright: false` whatever the library said, which made ordinary text
+unlocked on the board. It now follows the library, also in `place_component` and
+`update_pcb_from_schematic`. A board refreshed by an earlier version can
+therefore show one more graphics change for such footprints. Unlocked text also
+keeps its exact angle rather than being turned to read upright.
+
 ## Unreleased: omitted rectangular symbol pin coordinates are distributed (patch release)
 
 `create_symbol` no longer places every coordinate-less rectangular-unit pin at

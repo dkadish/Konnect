@@ -415,6 +415,10 @@ pub enum IpcGraphicDefinition {
         size: f64,
         /// Font stroke width in mm.
         stroke_width_mm: f64,
+        /// KiCad turns the text by 180° rather than draw it upside down. This
+        /// is what a footprint file negates as `(unlocked yes)`; it has
+        /// nothing to do with an item's `locked` state.
+        keep_upright: bool,
     },
 }
 

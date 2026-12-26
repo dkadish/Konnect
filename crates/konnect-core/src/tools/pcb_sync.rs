@@ -3115,6 +3115,7 @@ mod tests {
                     layer: silk(),
                     size: 1.0,
                     stroke_width_mm: 0.15,
+                    keep_upright: true,
                 },
             ],
             &konnect_ipc::IpcFieldPlacement::default(),

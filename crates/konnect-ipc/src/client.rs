@@ -4792,21 +4792,35 @@ fn build_graphic_child(
             layer,
             size,
             stroke_width_mm,
+            keep_upright,
         } => {
             let (tx, ty) = xf(*position);
-            builders::pack_any(
-                &builders::board_text_with_stroke_width(
-                    layer,
-                    text,
-                    tx,
-                    ty,
-                    *size,
-                    *stroke_width_mm,
-                    readable_text_angle(text_rotation + rotation),
-                    false,
-                ),
-                "kiapi.board.types.BoardText",
-            )
+            let angle = text_rotation + rotation;
+            // Text that KiCad does not keep upright is drawn at the angle it
+            // is given, so folding that angle would turn it around.
+            let angle = if *keep_upright {
+                readable_text_angle(angle)
+            } else {
+                angle.rem_euclid(360.0)
+            };
+            let mut board_text = builders::board_text_with_stroke_width(
+                layer,
+                text,
+                tx,
+                ty,
+                *size,
+                *stroke_width_mm,
+                angle,
+                false,
+            );
+            if let Some(attributes) = board_text
+                .text
+                .as_mut()
+                .and_then(|text| text.attributes.as_mut())
+            {
+                attributes.keep_upright = *keep_upright;
+            }
+            builders::pack_any(&board_text, "kiapi.board.types.BoardText")
         }
     }
 }
@@ -6175,6 +6189,7 @@ mod footprint_graphics_tests {
                 layer: "F.Fab".to_string(),
                 size: 0.5,
                 stroke_width_mm: 0.075,
+                keep_upright: true,
             },
         ];
         let fp = build(&graphics, 100.0, 50.0, 90.0);
@@ -6240,6 +6255,7 @@ mod footprint_graphics_tests {
             layer: "F.Fab".to_string(),
             size: 0.5,
             stroke_width_mm: 0.075,
+            keep_upright: true,
         }];
         let fp = build(&graphics, 0.0, 0.0, 180.0);
         let texts = texts(&fp);
@@ -6256,6 +6272,27 @@ mod footprint_graphics_tests {
                 .value_degrees,
             0.0
         );
+    }
+
+    /// `(unlocked yes)` text is meant to turn with the part, upside down
+    /// included, and KiCad only does that when told not to keep it upright.
+    #[test]
+    fn text_that_is_not_kept_upright_turns_with_the_footprint() {
+        for (keep_upright, expected) in [(true, 0.0), (false, 180.0)] {
+            let graphics = vec![IpcGraphicDefinition::Text {
+                text: "hello".to_string(),
+                position: (0.0, 0.0),
+                rotation: 0.0,
+                layer: "F.Fab".to_string(),
+                size: 0.5,
+                stroke_width_mm: 0.075,
+                keep_upright,
+            }];
+            let texts = texts(&build(&graphics, 0.0, 0.0, 180.0));
+            let attributes = texts[0].text.as_ref().unwrap().attributes.as_ref().unwrap();
+            assert_eq!(attributes.keep_upright, keep_upright);
+            assert_eq!(attributes.angle.unwrap().value_degrees, expected);
+        }
     }
 
     /// The Rectangle protobuf message is axis-aligned by construction, so a
@@ -6392,6 +6429,7 @@ mod footprint_graphics_tests {
                 layer: "Dwgs.User".to_string(),
                 size: 1.0,
                 stroke_width_mm: 0.15,
+                keep_upright: true,
             },
         ];
         let any = KiCadIpcClient::build_footprint_item(
