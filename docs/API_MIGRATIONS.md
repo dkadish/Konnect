@@ -2182,3 +2182,35 @@ open, falling back to the saved file otherwise. Scoring policy and every existin
 field are unchanged; the response adds `source`, either `"ipc"` or `"saved_file"`
 (matching `run_drc`'s own source-disclosure convention), so a caller can tell
 which board state was judged.
+
+## Unreleased: `run_design_review` keeps its response to 20,000 characters (minor release)
+
+`run_design_review` returned every finding, which on a 28-sheet design was
+124,119 characters: more than its client would accept, so no finding was
+visible.
+
+`design_review.findings` now holds the most serious findings that fit, still
+errors first, and is no longer guaranteed to be complete. A consumer that reads
+all of it must check the new `findings_page`:
+
+- `offset`, `returned`, `total`, `omitted`: what this response holds, out of the
+  findings at or above `severity_filter`.
+- `next_offset`: the `offset` of the next page, null on the last one.
+- `note`: the same in words, null when nothing was omitted.
+
+`status`, `verdict`, `errors`, `warnings`, `info`, `audits`, `coverage`, `drc`,
+`diagnostics` and `outcome` are always whole and mean what they did. Only
+`diagnostics`, the reasons for an `INCOMPLETE` verdict, can take the response past
+the limit; at least 4,000 characters are then kept for findings. A single finding
+larger than its room is still returned, alone.
+
+Also new:
+
+- `findings_by_rule`: `audit`, `rule`, `severity` and `count` for every finding,
+  before `severity_filter`, like the severity totals.
+- `rule` on each `audit_*` and `check_bom_health` finding: a stable identifier.
+- Optional arguments `offset`, `limit` and `output`. `output` writes the whole
+  report as JSON and is described by `report_file`; a failed write is reported
+  there and does not discard the review. KiCAD design files are refused.
+
+Each page reruns the review, DRC included. Prefer `output` for large designs.

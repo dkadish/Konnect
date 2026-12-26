@@ -10,8 +10,8 @@ use crate::mcp::protocol::CallToolResult;
 use crate::tool;
 use crate::tools::sch_connectivity::{net_graph_for, NetGraph, NetRoot};
 use crate::tools::{
-    get_path, invalid_arg, placed_pins_by_reference, project_name_for, sch_hierarchy, ToolContext,
-    ToolDef,
+    get_path, invalid_arg, opt_u32, placed_pins_by_reference, project_name_for, sch_hierarchy,
+    ToolContext, ToolDef,
 };
 use konnect_schematic_editor as cse;
 use konnect_sexp::{
@@ -23,7 +23,7 @@ use konnect_sexp::{
     },
 };
 use serde_json::{json, Value};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use tracing::info;
 
@@ -118,7 +118,11 @@ pub fn tools() -> Vec<ToolDef> {
              KiCAD's DRC, folding its errors, unconnected items and schematic-parity findings \
              into the verdict. Reports status, coverage, and diagnostics. Returns an INCOMPLETE \
              verdict instead of approval when coverage is partial, when an audit failed, or \
-             when DRC could not run. This is the tool to call when the user asks 'is my board \
+             when DRC could not run. The response is kept to 20,000 characters: verdict, \
+             coverage, diagnostics and counts by severity and rule are always whole (long \
+             diagnostics can exceed the limit), then the most serious findings that fit, with \
+             the number omitted. Page through the rest with 'offset', or set 'output' to write \
+             every finding to a file. This is the tool to call when the user asks 'is my board \
              ready?' or 'review my design'.",
             json!({
                 "type": "object",
@@ -129,6 +133,21 @@ pub fn tools() -> Vec<ToolDef> {
                         "type": "string",
                         "description": "Minimum severity to include: 'error', 'warning' (default), 'info'",
                         "default": "warning"
+                    },
+                    "offset": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Findings to skip, most serious first. Use findings_page.next_offset from the previous response; each page reruns the review",
+                        "default": 0
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Maximum findings to return. Fewer are returned when they would not fit the response size limit"
+                    },
+                    "output": {
+                        "type": "string",
+                        "description": "Optional path of a JSON report to write, holding every finding at or above severity_filter. Replaces an existing file; refuses KiCAD design files"
                     }
                 },
                 "required": ["schematic"]
@@ -163,6 +182,9 @@ pub fn tools() -> Vec<ToolDef> {
 #[derive(Debug, Clone, serde::Serialize)]
 struct AuditFinding {
     severity: &'static str, // "error", "warning", "info"
+    /// Stable identifier of the check, so findings can be counted by kind
+    /// without parsing `issue`.
+    rule: &'static str,
     category: &'static str, // "decoupling", "connection", "power", "dfm", "bom"
     component: Option<String>,
     issue: String,
@@ -281,6 +303,7 @@ async fn handle_audit_decoupling_file(
                 let pin_net = graph.name_of_root(pin_root);
                 findings.push(AuditFinding {
                     severity: "error",
+                    rule: "power_pin_no_decoupling",
                     category: "decoupling",
                     component: Some(inst.reference.clone()),
                     issue: format!(
@@ -353,6 +376,7 @@ async fn handle_audit_connections_file(
                         if !pull_up_roots.contains(&root) {
                             findings.push(AuditFinding {
                                 severity: "warning",
+                                rule: "i2c_no_pull_up",
                                 category: "connection",
                                 component: Some(inst.reference.clone()),
                                 issue: format!(
@@ -383,6 +407,7 @@ async fn handle_audit_connections_file(
                     if !pull_up_roots.contains(&root) {
                         findings.push(AuditFinding {
                             severity: "warning",
+                            rule: "reset_no_pull_up",
                             category: "connection",
                             component: Some(inst.reference.clone()),
                             issue: format!(
@@ -444,6 +469,7 @@ async fn handle_audit_power_rails_file(
         if !cap_roots.contains(root) {
             findings.push(AuditFinding {
                 severity: "error",
+                rule: "rail_no_decoupling",
                 category: "power",
                 component: None,
                 issue: format!("Power rail '{}' has no decoupling capacitors", net),
@@ -452,6 +478,7 @@ async fn handle_audit_power_rails_file(
         } else if !bulk_cap_roots.contains(root) {
             findings.push(AuditFinding {
                 severity: "warning",
+                rule: "rail_no_bulk_capacitance",
                 category: "power",
                 component: None,
                 issue: format!("Power rail '{}' has no bulk capacitance (>= 10uF)", net),
@@ -475,6 +502,7 @@ async fn handle_audit_power_rails_file(
         if !test_point_roots.contains(root) {
             findings.push(AuditFinding {
                 severity: "info",
+                rule: "rail_no_test_point",
                 category: "power",
                 component: None,
                 issue: format!("Power rail '{}' has no test point", net),
@@ -522,6 +550,7 @@ async fn handle_audit_manufacturing(
     if !has_edge_cuts {
         findings.push(AuditFinding {
             severity: "error",
+            rule: "no_board_outline",
             category: "dfm",
             component: None,
             issue: "No board outline found (Edge.Cuts layer is empty)".to_string(),
@@ -551,6 +580,7 @@ async fn handle_audit_manufacturing(
     if back_count > 0 && front_count > 0 {
         findings.push(AuditFinding {
             severity: "info",
+            rule: "dual_side_assembly",
             category: "dfm",
             component: None,
             issue: format!(
@@ -573,6 +603,7 @@ async fn handle_audit_manufacturing(
             if trace_min < min_trace {
                 findings.push(AuditFinding {
                     severity: "error",
+                    rule: "trace_width_below_fab_minimum",
                     category: "dfm",
                     component: None,
                     issue: format!(
@@ -1073,8 +1104,26 @@ async fn handle_run_design_review(
         _ => 0,
     };
 
+    let offset = match opt_u32(args, "offset") {
+        Ok(offset) => offset.unwrap_or(0) as usize,
+        Err(error) => return Ok(error),
+    };
+    let limit = match opt_u32(args, "limit") {
+        Ok(Some(0)) => return Ok(invalid_arg("limit", "must be at least 1")),
+        Ok(limit) => limit.map(|limit| limit as usize),
+        Err(error) => return Ok(error),
+    };
+    let output = match args.get("output") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(output)) if !output.trim().is_empty() => Some(output.as_str()),
+        Some(_) => return Ok(invalid_arg("output", "expected a non-empty file path")),
+    };
+
     let root_path = get_path(args, "schematic")?;
     let traversal = inspect_hierarchy(&root_path)?;
+    if let Some(reason) = output.and_then(|output| unusable_report_path(Path::new(output))) {
+        return Ok(invalid_arg("output", reason));
+    }
     let mut diagnostics = traversal.diagnostics;
     let mut schematic_coverage = SchematicReviewCoverage {
         sheet_instances: traversal.sheet_instances,
@@ -1236,6 +1285,9 @@ async fn handle_run_design_review(
         .flat_map(|audit| audit.findings.iter().cloned())
         .collect::<Vec<_>>();
 
+    // Counted before the severity filter, like the three totals below it.
+    let findings_by_rule = count_findings_by_rule(&audits);
+
     // Collect and filter findings
     let mut error_count = 0;
     let mut warning_count = 0;
@@ -1257,6 +1309,7 @@ async fn handle_run_design_review(
         rank >= min_rank
     });
 
+    // Stable, so pages of one unchanged design line up with each other.
     // Sort by severity (errors first)
     all_findings.sort_by(|a, b| {
         let rank_a = match a["severity"].as_str().unwrap_or("") {
@@ -1315,46 +1368,181 @@ async fn handle_run_design_review(
     );
     outcome["diagnostic_count"] = json!(diagnostics.len());
 
-    Ok(crate::outcome::attach(
-        CallToolResult::text(
-            serde_json::to_string(&json!({
-                "design_review": {
-                    "status": status,
-                    "verdict": verdict,
-                    "errors": error_count,
-                    "warnings": warning_count,
-                    "info": info_count,
-                    "severity_filter": severity_filter,
-                    "findings": all_findings,
-                    "audits": audit_summaries,
-                    "coverage": {
-                        "schematic": {
-                            "sheet_instances": schematic_coverage.sheet_instances,
-                            "schematic_files": schematic_coverage.schematic_files,
-                            "symbol_instances": schematic_coverage.symbol_instances,
-                            "resolved_symbols": schematic_coverage.resolved_symbols,
-                            "unresolved_symbols": schematic_coverage.unresolved_symbols,
-                            "named_nets": schematic_coverage.named_nets,
-                            "multi_unit_symbols": schematic_coverage.multi_unit_symbols
-                        },
-                        "board": board_coverage.map(|coverage| json!({
-                            "footprints": coverage.footprints,
-                            "pads": coverage.pads,
-                            "named_nets": coverage.named_nets
-                        }))
-                    },
-                    // Null when no board was supplied, or when DRC could not run
-                    // — in the latter case `diagnostics` says so and the verdict
-                    // is INCOMPLETE. Never zero: this review must not be able to
-                    // imply a clean board it did not check.
-                    "drc": drc_summary,
-                    "diagnostics": diagnostics
-                }
-            }))
-            .unwrap(),
-        ),
-        outcome,
-    ))
+    let mut body = json!({
+        "design_review": {
+            "status": status,
+            "verdict": verdict,
+            "errors": error_count,
+            "warnings": warning_count,
+            "info": info_count,
+            "findings_by_rule": findings_by_rule,
+            "severity_filter": severity_filter,
+            "audits": audit_summaries,
+            "coverage": {
+                "schematic": {
+                    "sheet_instances": schematic_coverage.sheet_instances,
+                    "schematic_files": schematic_coverage.schematic_files,
+                    "symbol_instances": schematic_coverage.symbol_instances,
+                    "resolved_symbols": schematic_coverage.resolved_symbols,
+                    "unresolved_symbols": schematic_coverage.unresolved_symbols,
+                    "named_nets": schematic_coverage.named_nets,
+                    "multi_unit_symbols": schematic_coverage.multi_unit_symbols
+                },
+                "board": board_coverage.map(|coverage| json!({
+                    "footprints": coverage.footprints,
+                    "pads": coverage.pads,
+                    "named_nets": coverage.named_nets
+                }))
+            },
+            // Null when no board was supplied, or when DRC could not run
+            // — in the latter case `diagnostics` says so and the verdict
+            // is INCOMPLETE. Never zero: this review must not be able to
+            // imply a clean board it did not check.
+            "drc": drc_summary,
+            "diagnostics": diagnostics
+        },
+        "outcome": outcome
+    });
+
+    if let Some(output) = output {
+        let mut report = body.clone();
+        report["design_review"]["findings"] = json!(all_findings);
+        // The review is done either way, so a report that cannot be written is
+        // stated beside it rather than replacing it.
+        body["design_review"]["report_file"] =
+            match super::drc::write_report(output, &serde_json::to_string_pretty(&report)?).await {
+                Ok(()) => json!({
+                    "path": output,
+                    "written": true,
+                    "findings": all_findings.len()
+                }),
+                Err(error) => json!({
+                    "path": output,
+                    "written": false,
+                    "error": format!("{error:#}")
+                }),
+            };
+    }
+
+    attach_findings_page(&mut body, &all_findings, offset, limit)?;
+    Ok(CallToolResult::text(serde_json::to_string(&body)?))
+}
+
+/// The size `run_design_review` keeps its response to, in characters.
+///
+/// A 28-sheet design produced 124,119 characters, which its client refused
+/// outright, so no finding was visible at all. The tool description states this
+/// number; change both together.
+const MAX_REVIEW_RESPONSE_CHARS: usize = 20_000;
+
+/// Room the findings keep when the parts that are never shortened, the
+/// diagnostics above all, use up [`MAX_REVIEW_RESPONSE_CHARS`] by themselves.
+const MIN_FINDINGS_CHARS: usize = 4_000;
+
+/// Add the findings from `offset` that fit, and the account of those that do
+/// not. Everything already in `body` stays whole.
+///
+/// At least one finding is returned whenever one is left, even if it is larger
+/// than its room: a page that returned none would have no next offset.
+fn attach_findings_page(
+    body: &mut Value,
+    findings: &[Value],
+    offset: usize,
+    limit: Option<usize>,
+) -> anyhow::Result<()> {
+    let total = findings.len();
+    let page = |returned: usize| {
+        let next = offset.saturating_add(returned);
+        let omitted = total - returned;
+        json!({
+            "offset": offset,
+            "returned": returned,
+            "total": total,
+            "omitted": omitted,
+            "next_offset": (next < total).then_some(next),
+            "note": (omitted > 0).then(|| format!(
+                "{omitted} of {total} findings at or above severity_filter are not in this \
+                 response. Pass offset to page through them, or output to write them all to a file."
+            )),
+        })
+    };
+
+    // Measured with every number of the page account at its widest.
+    body["design_review"]["findings"] = json!([]);
+    body["design_review"]["findings_page"] = page(0);
+    let fixed = serde_json::to_string(body)?.chars().count() + total.to_string().len() * 2;
+    let room = MAX_REVIEW_RESPONSE_CHARS
+        .saturating_sub(fixed)
+        .max(MIN_FINDINGS_CHARS);
+
+    let mut used = 0;
+    let mut shown = Vec::new();
+    for finding in findings
+        .iter()
+        .skip(offset)
+        .take(limit.unwrap_or(usize::MAX))
+    {
+        let size = serde_json::to_string(finding)?.chars().count() + 1;
+        if !shown.is_empty() && used + size > room {
+            break;
+        }
+        used += size;
+        shown.push(finding);
+    }
+    body["design_review"]["findings_page"] = page(shown.len());
+    body["design_review"]["findings"] = json!(shown);
+    Ok(())
+}
+
+/// How many findings each rule produced, most serious and most frequent first.
+fn count_findings_by_rule(audits: &[AuditAggregate]) -> Vec<Value> {
+    let mut counts: BTreeMap<(u8, &str, &str, &str), usize> = BTreeMap::new();
+    for audit in audits {
+        for finding in &audit.findings {
+            let severity = finding["severity"].as_str().unwrap_or("info");
+            let rank = match severity {
+                "error" => 0,
+                "warning" => 1,
+                _ => 2,
+            };
+            let rule = finding["rule"].as_str().unwrap_or("unspecified");
+            *counts
+                .entry((rank, audit.name, rule, severity))
+                .or_default() += 1;
+        }
+    }
+    let mut counts: Vec<_> = counts.into_iter().collect();
+    counts.sort_by_key(|((rank, ..), count)| (*rank, std::cmp::Reverse(*count)));
+    counts
+        .into_iter()
+        .map(|((_, audit, rule, severity), count)| {
+            json!({ "audit": audit, "rule": rule, "severity": severity, "count": count })
+        })
+        .collect()
+}
+
+/// Why a report must not be written to `output`, checked before any audit runs.
+/// The write replaces its destination, so a design file is never one.
+fn unusable_report_path(output: &Path) -> Option<&'static str> {
+    // Through a link too: the name alone does not say what would be replaced.
+    let target = output
+        .canonicalize()
+        .unwrap_or_else(|_| output.to_path_buf());
+    let is_design_file = target.extension().is_some_and(|extension| {
+        extension
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            .starts_with("kicad_")
+    });
+    if is_design_file {
+        Some("must not be a KiCAD design file")
+    } else if output.is_dir() {
+        Some("is a directory")
+    } else if output.ancestors().skip(1).any(Path::is_file) {
+        Some("has a parent that is a file, not a directory")
+    } else {
+        None
+    }
 }
 
 // ─── BOM health check ───────────────────────────────────────────────────────
@@ -1393,6 +1581,7 @@ async fn handle_check_bom_health_file(
             missing_value += 1;
             findings.push(AuditFinding {
                 severity: "warning",
+                rule: "missing_value",
                 category: "bom",
                 component: Some(reference.to_owned()),
                 issue: format!("{} has no value assigned", reference),
@@ -1407,6 +1596,7 @@ async fn handle_check_bom_health_file(
             missing_footprint += 1;
             findings.push(AuditFinding {
                 severity: "error",
+                rule: "missing_footprint",
                 category: "bom",
                 component: Some(reference.to_owned()),
                 issue: format!("{} ({}) has no footprint assigned", reference, value),
@@ -1420,6 +1610,7 @@ async fn handle_check_bom_health_file(
             missing_mpn += 1;
             findings.push(AuditFinding {
                 severity: "warning",
+                rule: "missing_mpn",
                 category: "bom",
                 component: Some(reference.to_owned()),
                 issue: format!(
@@ -1706,6 +1897,7 @@ fn check_silkscreen_overlap(
                 // Less than 1mm apart
                 findings.push(AuditFinding {
                     severity: "warning",
+                    rule: "footprints_too_close",
                     category: "dfm",
                     component: Some(format!("{}, {}", ref_a, ref_b)),
                     issue: format!(
@@ -1943,6 +2135,182 @@ mod review_completion_tests {
                 .unwrap_err()
                 .contains("JSON objects")
         );
+    }
+
+    /// `count` resistors with no footprint and no value: two findings each, the
+    /// errors after the warnings in file order.
+    fn faulty_schematic(count: usize) -> String {
+        let body = single_unit_schematic("");
+        let start = body.find("  (symbol\n    (lib_id").unwrap();
+        let end = body.rfind(')').unwrap();
+        let symbols: String = (1..=count)
+            .map(|n| {
+                body[start..end]
+                    .replace("\"R1\"", &format!("\"R{n}\""))
+                    .replace("\"10k\"", "\"\"")
+                    .replace("33333333-3333-4333", &format!("{n:08}-3333-4333"))
+            })
+            .collect();
+        format!("{}{symbols})\n", &body[..start])
+    }
+
+    async fn sized_review(args: Value) -> (usize, Value) {
+        let result = handle_run_design_review(&args, &test_ctx()).await.unwrap();
+        let crate::mcp::protocol::ToolContent::Text { text } = &result.content[0] else {
+            panic!("review result must be text JSON")
+        };
+        (text.chars().count(), review_json(result))
+    }
+
+    /// 600 findings came back whole and the client refused the response, so
+    /// nobody saw one. The parts that decide what to do next all stay.
+    #[tokio::test]
+    async fn a_large_review_fits_its_documented_size_and_says_what_it_left_out() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("large.kicad_sch");
+        std::fs::write(&root, faulty_schematic(300)).unwrap();
+
+        let (size, body) = sized_review(json!({ "schematic": root })).await;
+        let report = &body["design_review"];
+        assert!(size <= MAX_REVIEW_RESPONSE_CHARS, "{size} characters");
+        assert!(
+            size > MAX_REVIEW_RESPONSE_CHARS * 9 / 10,
+            "{size} characters"
+        );
+        assert!(report["verdict"].as_str().unwrap().starts_with("NOT READY"));
+        assert_eq!(report["errors"], 300);
+        assert_eq!(report["warnings"], 300);
+        assert_eq!(report["coverage"]["schematic"]["symbol_instances"], 300);
+        assert_eq!(
+            report["findings_by_rule"],
+            json!([
+                { "audit": "bom_health", "rule": "missing_footprint", "severity": "error", "count": 300 },
+                { "audit": "bom_health", "rule": "missing_value", "severity": "warning", "count": 300 },
+            ])
+        );
+
+        let shown = report["findings"].as_array().unwrap();
+        assert!(!shown.is_empty());
+        assert!(shown.iter().all(|finding| finding["severity"] == "error"));
+        let page = &report["findings_page"];
+        assert_eq!(page["total"], 600);
+        assert_eq!(page["returned"], shown.len());
+        assert_eq!(page["omitted"], 600 - shown.len());
+        assert_eq!(page["next_offset"], shown.len());
+        assert!(page["note"]
+            .as_str()
+            .unwrap()
+            .contains("not in this response"));
+    }
+
+    #[tokio::test]
+    async fn pages_cover_every_finding_once_and_each_fits() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("large.kicad_sch");
+        std::fs::write(&root, faulty_schematic(150)).unwrap();
+
+        let mut issues = Vec::new();
+        let mut offset = json!(0);
+        while !offset.is_null() {
+            let (size, body) = sized_review(json!({ "schematic": root, "offset": offset })).await;
+            assert!(size <= MAX_REVIEW_RESPONSE_CHARS, "{size} characters");
+            let report = &body["design_review"];
+            issues.extend(
+                report["findings"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|finding| finding["issue"].as_str().unwrap().to_string()),
+            );
+            offset = report["findings_page"]["next_offset"].clone();
+        }
+        assert_eq!(issues.len(), 300);
+        assert_eq!(issues.iter().collect::<HashSet<_>>().len(), 300);
+
+        let (_, body) = sized_review(json!({ "schematic": root, "limit": 3 })).await;
+        assert_eq!(body["design_review"]["findings_page"]["returned"], 3);
+        assert_eq!(body["design_review"]["findings_page"]["omitted"], 297);
+    }
+
+    /// The reasons for INCOMPLETE are the one part allowed past the limit.
+    #[tokio::test]
+    async fn incomplete_reasons_are_never_shortened() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("unresolved.kicad_sch");
+        // No embedded symbols, so every part is a diagnostic of its own.
+        let source = faulty_schematic(300);
+        let start = source.find("  (lib_symbols").unwrap();
+        let end = source.find("  (label").unwrap();
+        std::fs::write(
+            &root,
+            format!("{}  (lib_symbols)\n{}", &source[..start], &source[end..]),
+        )
+        .unwrap();
+
+        for offset in [0, 1] {
+            let (size, body) = sized_review(json!({ "schematic": root, "offset": offset })).await;
+            let report = &body["design_review"];
+            assert!(
+                size > MAX_REVIEW_RESPONSE_CHARS,
+                "the fixture must overflow"
+            );
+            assert_eq!(
+                report["verdict"],
+                "INCOMPLETE — review could not evaluate the full design"
+            );
+            assert_eq!(report["diagnostics"].as_array().unwrap().len(), 300);
+            assert!(report["findings_page"]["returned"].as_u64().unwrap() > 1);
+            assert!(report["findings_page"]["omitted"].as_u64().unwrap() > 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_report_file_holds_every_finding() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("large.kicad_sch");
+        let output = tmp.path().join("reports/review.json");
+        std::fs::write(&root, faulty_schematic(150)).unwrap();
+
+        let (size, body) = sized_review(json!({ "schematic": root, "output": output })).await;
+        assert!(size <= MAX_REVIEW_RESPONSE_CHARS, "{size} characters");
+        assert_eq!(body["design_review"]["report_file"]["written"], true);
+        assert_eq!(body["design_review"]["report_file"]["findings"], 300);
+        let report: Value =
+            serde_json::from_str(&std::fs::read_to_string(&output).unwrap()).unwrap();
+        assert_eq!(
+            report["design_review"]["findings"]
+                .as_array()
+                .unwrap()
+                .len(),
+            300
+        );
+        assert_eq!(
+            report["design_review"]["verdict"],
+            body["design_review"]["verdict"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_report_never_replaces_a_design_file() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("root.kicad_sch");
+        std::fs::write(&root, single_unit_schematic("")).unwrap();
+        let before = std::fs::read_to_string(&root).unwrap();
+
+        for output in [
+            root.clone(),
+            tmp.path().to_path_buf(),
+            root.join("review.json"),
+        ] {
+            let result = handle_run_design_review(
+                &json!({ "schematic": root, "output": output }),
+                &test_ctx(),
+            )
+            .await
+            .unwrap();
+            assert!(result.is_error, "{}", output.display());
+        }
+        assert_eq!(std::fs::read_to_string(&root).unwrap(), before);
     }
 
     #[tokio::test]
