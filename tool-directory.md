@@ -216,7 +216,7 @@ and Windows servers do not.
 | `create_schematic` | Create a new blank `.kicad_sch` schematic file, on A4 unless another paper size is given. Use `set_schematic_page` to change it later. |
 | `set_schematic_page` | Set the sheet's paper size (A0–A5, A–E, US Letter/Legal/Ledger) and orientation. Returns the size in mm — content outside the frame still exports and still nets up, so a too-small page is a silent defect. |
 | `add_hierarchical_sheet` | Insert a hierarchical sheet into a parent schematic, linking it to a child `.kicad_sch` file. Creates the child file if it doesn't exist, or links to an existing one (multi-instance reuse). Patches existing symbols' instance paths if the linked file already has components. |
-| `edit_sheet` | Rename, resize, reposition, or repoint (`Sheetfile`) an existing sheet. |
+| `edit_sheet` | Rename, resize, reposition, or repoint (`Sheetfile`) an existing sheet. A `new_file` that does not exist, read relative to the parent sheet's folder, is refused. |
 | `move_sheet` | Reposition a sheet on the parent canvas without touching any other field. |
 | `move_sheet_file` | Move or rename a child sheet's `.kicad_sch` file and update every sheet that places it, the sheets it places itself, and the board's `sheetfile` entries. `new_file` is relative to the project folder; missing folders are created and an existing file is never overwritten. Undoes everything if a step fails. Refuses while KiCad has the schematic open, or the board when it needs a change. Supports `dry_run`, which names what would refuse the move in `blocked_by`. |
 | `delete_sheet` | Remove a sheet reference from the parent schematic. Does not delete the child file. |
