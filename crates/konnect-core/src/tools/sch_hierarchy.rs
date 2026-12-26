@@ -8,6 +8,7 @@
 //! schematic-editing commands upstream (`schematic_commands.proto` is empty),
 //! so there's no dual IPC/file path to maintain, unlike the PCB toolsets.
 
+use super::sch_connectivity::{ConnectivityIndex, COINCIDENT_TOLERANCE};
 use crate::mcp::{error::ToolErrorKind, protocol::CallToolResult};
 use crate::tool;
 use crate::tools::{
@@ -15,7 +16,11 @@ use crate::tools::{
     require_str, ToolContext, ToolDef,
 };
 use konnect_schematic_editor as cse;
-use konnect_sexp::schematic::{format_hierarchical_sheet, HierarchicalSheetSpec};
+use konnect_sexp::geometry::points_coincident;
+use konnect_sexp::schematic::{
+    extract_all_net_labels, extract_buses, extract_wires, format_hierarchical_sheet,
+    HierarchicalSheetSpec, LabelKind, Wire,
+};
 use konnect_sexp::writer::{write_atomic_if_unchanged, write_new_atomic};
 use konnect_sexp::{
     commit_command, commit_file_transaction, parse_sexp, prepare_command, read_consistent,
@@ -265,7 +270,11 @@ pub fn tools() -> Vec<ToolDef> {
         ),
         tool!(
             "delete_sheet_pin",
-            "Remove a single pin from a sheet without touching the rest of the sheet.",
+            "Remove a single pin from a sheet without touching the rest of the sheet. \
+             Deletes nothing else, and reports what the pin leaves behind: wires and \
+             buses that now end on nothing (dangling_wires), labels that sat on the pin \
+             (unconnected_labels), and whether the child sheet still has a hierarchical \
+             label of that name (child_sheet).",
             json!({
                 "type": "object",
                 "properties": {
@@ -2285,6 +2294,13 @@ async fn handle_delete_sheet_pin(
         }
     };
     let sheet_uuid = sheet.uuid.clone();
+    let sheet_file = sheet.file().to_owned();
+    let vacated: Vec<(f64, f64)> = sheet
+        .pins
+        .iter()
+        .filter(|pin| pin.name == pin_name)
+        .map(cse::SheetPin::position)
+        .collect();
 
     if !sheet.remove_pin(&pin_name) {
         return Ok(CallToolResult::error(format!(
@@ -2292,6 +2308,10 @@ async fn handle_delete_sheet_pin(
             pin_name, sheet_name
         )));
     }
+    // Read from the edited model before committing it, so a sheet this cannot
+    // follow is refused while nothing has been written.
+    let (dangling_wires, unconnected_labels) =
+        unconnected_at(&parse_sexp(&sch.to_source())?, &vacated);
     if let Some(error) =
         commit_edited_sheet_item(&sch_path, &before, &sch, &sheet_uuid, "delete_sheet_pin")?
     {
@@ -2300,8 +2320,101 @@ async fn handle_delete_sheet_pin(
 
     Ok(CallToolResult::json(&json!({
         "deleted_pin": pin_name,
-        "sheet": sheet_name
+        "sheet": sheet_name,
+        "dangling_wires": dangling_wires,
+        "unconnected_labels": unconnected_labels,
+        "child_sheet": matching_child_labels(&parent_dir(&sch_path), &sheet_file, &pin_name)
     })))
+}
+
+/// The wires and buses in `tree` with an end at one of `points` that nothing
+/// holds there, and the labels at those points that attach to nothing.
+fn unconnected_at(
+    tree: &konnect_sexp::SexpNode,
+    points: &[(f64, f64)],
+) -> (Vec<Value>, Vec<Value>) {
+    let wires = extract_wires(tree);
+    let buses = extract_buses(tree);
+    let labels = extract_all_net_labels(tree);
+    let index = ConnectivityIndex::build(tree, &wires, &buses, &labels, COINCIDENT_TOLERANCE);
+    let meets = |x: f64, y: f64, (px, py): (f64, f64)| {
+        points_coincident(x, y, px, py, COINCIDENT_TOLERANCE)
+    };
+    let vacated = |x: f64, y: f64| points.iter().any(|&point| meets(x, y, point));
+    let ends = |line: &Wire| [(line.x1, line.y1), (line.x2, line.y2)];
+
+    // The index judges wire ends for every tool. It has no such rule for
+    // buses, which only a label, a sheet pin or another bus can hold here.
+    let bus_end_held = |bus: &Wire, x: f64, y: f64| {
+        index.has_label(x, y)
+            || index.has_sheet_pin(x, y)
+            || buses.iter().any(|other| {
+                !std::ptr::eq(other, bus) && ends(other).iter().any(|&end| meets(x, y, end))
+            })
+    };
+    let report = |kind: &str, line: &Wire, (x, y): (f64, f64)| {
+        json!({
+            "uuid": line.uuid,
+            "kind": kind,
+            "x1": line.x1, "y1": line.y1, "x2": line.x2, "y2": line.y2,
+            "dangling_at": { "x": x, "y": y }
+        })
+    };
+    let mut dangling = Vec::new();
+    for wire in &wires {
+        for (x, y) in ends(wire) {
+            if vacated(x, y) && !index.terminates_wire_end(x, y) {
+                dangling.push(report("wire", wire, (x, y)));
+            }
+        }
+    }
+    for bus in &buses {
+        for (x, y) in ends(bus) {
+            if vacated(x, y) && !bus_end_held(bus, x, y) {
+                dangling.push(report("bus", bus, (x, y)));
+            }
+        }
+    }
+
+    let unconnected_labels = labels
+        .iter()
+        .filter(|label| label.kind != LabelKind::PowerSymbol)
+        .filter(|label| vacated(label.x, label.y))
+        .filter(|label| {
+            let (x, y) = (label.x, label.y);
+            !index.on_wire(x, y)
+                && !index.on_bus(x, y)
+                && !index.has_pin(x, y)
+                && !index.has_sheet_pin(x, y)
+        })
+        .map(|label| json!({ "uuid": label.uuid, "net": label.net, "x": label.x, "y": label.y }))
+        .collect();
+    (dangling, unconnected_labels)
+}
+
+/// Whether the child sheet still has a hierarchical label named `pin_name`.
+/// `has_matching_label` is null, with an `error`, when the child cannot be read.
+fn matching_child_labels(dir: &Path, sheet_file: &str, pin_name: &str) -> Value {
+    match cse::Schematic::load(dir.join(sheet_file)) {
+        Ok(child) => {
+            let matching: Vec<Value> = child
+                .hierarchical_labels
+                .iter()
+                .filter(|label| label.text == pin_name)
+                .map(|label| json!({ "uuid": label.uuid, "x": label.at.x, "y": label.at.y }))
+                .collect();
+            json!({
+                "file": sheet_file,
+                "has_matching_label": !matching.is_empty(),
+                "matching_labels": matching
+            })
+        }
+        Err(error) => json!({
+            "file": sheet_file,
+            "has_matching_label": null,
+            "error": format!("The child sheet could not be read: {error}")
+        }),
+    }
 }
 
 async fn handle_validate_sheet_pins(
@@ -4848,6 +4961,9 @@ mod tests {
         .await
         .unwrap();
         assert!(!result.is_error);
+        // The child sheet is blank.
+        let body = result_json(&result);
+        assert_eq!(body["child_sheet"]["has_matching_label"], false);
 
         let parent = cse::Schematic::load(&root).unwrap();
         assert!(parent
@@ -4856,6 +4972,127 @@ mod tests {
             .unwrap()
             .pin_by_name("VCC")
             .is_none());
+    }
+
+    const WIRE: &str = "17000000-0000-4000-8000-000000000001";
+    const SECOND_WIRE: &str = "17000000-0000-4000-8000-000000000002";
+    const LABEL: &str = "17000000-0000-4000-8000-000000000003";
+
+    fn drawn(tag: &str, uuid: &str, (x1, y1): (f64, f64), (x2, y2): (f64, f64)) -> String {
+        format!(
+            "\t({tag}\n\t\t(pts\n\t\t\t(xy {x1} {y1}) (xy {x2} {y2})\n\t\t)\n\t\t(stroke\n\t\t\t(width 0)\n\t\t\t(type default)\n\t\t)\n\t\t(uuid \"{uuid}\")\n\t)\n"
+        )
+    }
+
+    /// The KiCad-saved sheet with pins A at (101.6, 106.68) and B at
+    /// (152.4, 106.68), plus `items`, and its child when `with_child`.
+    async fn delete_pin_a(items: &str, with_child: bool) -> (Value, String, String) {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("root.kicad_sch");
+        let source = include_str!("../../tests/fixtures/sheet_pin_edges/sheet_pin_edges.kicad_sch")
+            .replace("\r\n", "\n")
+            .replacen("\t(sheet\n", &format!("{items}\t(sheet\n"), 1);
+        std::fs::write(&root, &source).unwrap();
+        let child = tmp.path().join("child.kicad_sch");
+        let child_source = include_str!("../../tests/fixtures/sheet_pin_edges/child.kicad_sch");
+        if with_child {
+            std::fs::write(&child, child_source).unwrap();
+        }
+        let result = handle_delete_sheet_pin(
+            &json!({ "schematic": root.display().to_string(), "sheet_name": "child", "pin_name": "A" }),
+            &test_ctx(),
+        )
+        .await
+        .unwrap();
+        assert!(!result.is_error, "{:?}", result.content);
+        if with_child {
+            assert_eq!(std::fs::read_to_string(&child).unwrap(), child_source);
+        }
+        let after = std::fs::read_to_string(&root).unwrap();
+        (result_json(&result), source, after)
+    }
+
+    #[tokio::test]
+    async fn delete_sheet_pin_reports_the_wire_and_child_label_it_leaves() {
+        let wire = drawn("wire", WIRE, (101.6, 106.68), (88.9, 106.68));
+        let (body, before, after) = delete_pin_a(&wire, true).await;
+
+        assert_eq!(body["deleted_pin"], "A");
+        // The wire's far end was floating before the call: only the end the
+        // pin held is this call's doing.
+        assert_eq!(
+            body["dangling_wires"],
+            json!([{
+                "uuid": WIRE,
+                "kind": "wire",
+                "x1": 101.6, "y1": 106.68, "x2": 88.9, "y2": 106.68,
+                "dangling_at": { "x": 101.6, "y": 106.68 }
+            }])
+        );
+        assert_eq!(body["unconnected_labels"], json!([]));
+        assert_eq!(body["child_sheet"]["file"], "child.kicad_sch");
+        assert_eq!(body["child_sheet"]["has_matching_label"], true);
+        let labels = body["child_sheet"]["matching_labels"].as_array().unwrap();
+        assert_eq!(labels.len(), 1);
+        assert_eq!(labels[0]["x"], 97.79);
+        assert_eq!(labels[0]["y"], 101.6);
+
+        // Nothing but the pin went. The sheet block itself is reserialized
+        // (#7), so compare its pins and everything around it.
+        let model = cse::Schematic::from_source("root.kicad_sch", after.clone()).unwrap();
+        let pins = &model.sheets.by_name("child").unwrap().pins;
+        assert_eq!(
+            pins.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
+            ["B"]
+        );
+        let around_sheet = |source: &str| {
+            let start = source.find("\t(sheet\n").unwrap();
+            let end = start + source[start..].find("\n\t)").unwrap();
+            (source[..start].to_owned(), source[end..].to_owned())
+        };
+        assert_eq!(around_sheet(&after), around_sheet(&before));
+    }
+
+    #[tokio::test]
+    async fn delete_sheet_pin_does_not_report_a_wire_end_something_else_holds() {
+        // Two wires meet at the pin, so each still ends on the other.
+        let corner = drawn("wire", WIRE, (101.6, 106.68), (88.9, 106.68))
+            + &drawn("wire", SECOND_WIRE, (101.6, 106.68), (101.6, 88.9));
+        // A wire that never touched the pin floats at both ends.
+        let elsewhere = drawn("wire", WIRE, (25.4, 25.4), (50.8, 25.4));
+        for items in ["", corner.as_str(), elsewhere.as_str()] {
+            let (body, ..) = delete_pin_a(items, true).await;
+            assert_eq!(body["dangling_wires"], json!([]), "{items}");
+        }
+    }
+
+    #[tokio::test]
+    async fn delete_sheet_pin_reports_a_bus_and_a_label_that_sat_on_the_pin() {
+        let bus = drawn("bus", WIRE, (88.9, 106.68), (101.6, 106.68));
+        let (body, ..) = delete_pin_a(&bus, true).await;
+        assert_eq!(body["dangling_wires"][0]["uuid"], WIRE);
+        assert_eq!(body["dangling_wires"][0]["kind"], "bus");
+        assert_eq!(
+            body["dangling_wires"][0]["dangling_at"],
+            json!({ "x": 101.6, "y": 106.68 })
+        );
+
+        let label =
+            format!("\t(label \"SENSE\"\n\t\t(at 101.6 106.68 180)\n\t\t(uuid \"{LABEL}\")\n\t)\n");
+        let (body, ..) = delete_pin_a(&label, true).await;
+        assert_eq!(body["dangling_wires"], json!([]));
+        assert_eq!(
+            body["unconnected_labels"],
+            json!([{ "uuid": LABEL, "net": "SENSE", "x": 101.6, "y": 106.68 }])
+        );
+    }
+
+    /// An unreadable child is unknown, which is not the same as "no label".
+    #[tokio::test]
+    async fn delete_sheet_pin_says_when_the_child_sheet_could_not_be_checked() {
+        let (body, ..) = delete_pin_a("", false).await;
+        assert_eq!(body["child_sheet"]["has_matching_label"], json!(null));
+        assert!(body["child_sheet"]["error"].is_string(), "{body}");
     }
 
     #[tokio::test]
