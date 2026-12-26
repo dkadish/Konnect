@@ -2020,7 +2020,6 @@ pub(crate) struct SchematicOwnership {
     pub project_file: std::path::PathBuf,
     /// The first of `roots` that is the schematic or places it.
     pub root_schematic: std::path::PathBuf,
-    pub root_uuid: String,
     /// Every root sheet of the project, the one named after it first.
     pub roots: Vec<std::path::PathBuf>,
     /// The schematic's hierarchy paths under all of `roots`.
@@ -2169,49 +2168,31 @@ pub(crate) fn resolve_schematic_ownership(
     let mut owners = Vec::new();
     let mut complete = true;
     for project_file in project_files {
-        let mut roots = vec![project_file.with_extension("kicad_sch")];
-        match sheet_files::root_sheets(&project_file) {
-            // A listed file that is not there places nothing.
-            Ok(listed) => {
-                for root in listed {
-                    if root.exists() && !same_schematic_document(&root, &roots[0]) {
-                        roots.push(root);
-                    }
-                }
-            }
-            Err(_) => complete = false,
-        }
+        let (roots, all_listed) = project_roots(&project_file);
+        complete &= all_listed;
         candidates.extend(roots.iter().cloned());
 
         let mut reaching = None;
         let mut instance_paths: Vec<String> = Vec::new();
         for root_schematic in &roots {
-            let root_uuid = konnect_schematic_editor::Schematic::load(root_schematic)
-                .ok()
-                .and_then(|root| root.uuid.clone());
-            let Some(root_uuid) = root_uuid else {
+            let Some(root_uuid) = root_sheet_uuid(root_schematic) else {
                 complete = false;
                 continue;
             };
-            let found = if same_schematic_document(root_schematic, target) {
-                vec![format!("/{root_uuid}")]
-            } else {
-                let found = sheet_file_instance_paths(root_schematic, &root_uuid, target);
-                complete &= found.is_some();
-                found.unwrap_or_default()
-            };
+            let found = sheet_file_instance_paths(root_schematic, &root_uuid, target);
+            complete &= found.is_some();
+            let found = found.unwrap_or_default();
             if !found.is_empty() && reaching.is_none() {
-                reaching = Some((root_schematic.clone(), root_uuid));
+                reaching = Some(root_schematic.clone());
             }
             instance_paths.extend(found);
         }
         instance_paths.sort();
         instance_paths.dedup();
-        if let Some((root_schematic, root_uuid)) = reaching {
+        if let Some(root_schematic) = reaching {
             owners.push(SchematicOwnership {
                 project_file,
                 root_schematic,
-                root_uuid,
                 roots,
                 instance_paths,
             });
@@ -2281,14 +2262,41 @@ fn collect_sheet_instance_paths(
     complete
 }
 
-/// Every hierarchy path at which the root `root_schematic` instantiates
-/// `target`, sorted. `None` when a sheet on the way cannot be read, so the
+/// Every root sheet of a project: the schematic named after it, then any other
+/// that KiCad 10 lists and that exists, since a missing one places nothing.
+/// The flag is false when the list could not be read.
+pub(crate) fn project_roots(project_file: &std::path::Path) -> (Vec<std::path::PathBuf>, bool) {
+    let mut roots = vec![project_file.with_extension("kicad_sch")];
+    let Ok(listed) = sheet_files::root_sheets(project_file) else {
+        return (roots, false);
+    };
+    for root in listed {
+        if root.exists() && !same_schematic_document(&root, &roots[0]) {
+            roots.push(root);
+        }
+    }
+    (roots, true)
+}
+
+/// The UUID a root sheet's hierarchy paths start with.
+pub(crate) fn root_sheet_uuid(root_schematic: &std::path::Path) -> Option<String> {
+    konnect_schematic_editor::Schematic::load(root_schematic)
+        .ok()?
+        .uuid
+        .clone()
+}
+
+/// Every hierarchy path the root `root_schematic` gives `target`, sorted:
+/// its own when it is the target, otherwise one per placement. `None` when a sheet on the way cannot be read, so the
 /// set is not known to be complete.
 pub(crate) fn sheet_file_instance_paths(
     root_schematic: &std::path::Path,
     root_uuid: &str,
     target: &std::path::Path,
 ) -> Option<Vec<String>> {
+    if same_schematic_document(root_schematic, target) {
+        return Some(vec![format!("/{root_uuid}")]);
+    }
     let mut found = Vec::new();
     let complete = collect_sheet_instance_paths(
         root_schematic,

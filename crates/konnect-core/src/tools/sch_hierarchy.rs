@@ -1169,12 +1169,14 @@ fn read_back_sheet_pin(
 
 /// Where a sheet added to, or deleted from, a parent file sits in its project.
 struct SheetParent {
+    path: PathBuf,
     project_name: String,
-    root_schematic: PathBuf,
-    root_uuid: String,
+    /// Every root sheet of the project with its UUID. `None` when one cannot
+    /// be read, so what it places is unknown.
+    roots: Option<Vec<(PathBuf, String)>>,
     /// The parent's hierarchy paths, which the sheets inside it key to.
     instance_paths: Vec<String>,
-    /// Whether the parent is the root, which alone carries `sheet_instances`.
+    /// Whether the parent is a root, which alone carries `sheet_instances`.
     is_root: bool,
 }
 
@@ -1196,10 +1198,14 @@ impl SheetParent {
         }
     }
 
-    /// Every hierarchy path at which the root instantiates `file`, or `None`
-    /// when a sheet on the way cannot be read.
+    /// Every hierarchy path the project's roots give `file`, or `None` when a
+    /// sheet on the way cannot be read.
     fn live_paths_of(&self, file: &Path) -> Option<Vec<String>> {
-        super::sheet_file_instance_paths(&self.root_schematic, &self.root_uuid, file)
+        let mut live = Vec::new();
+        for (root, uuid) in self.roots.as_ref()? {
+            live.extend(super::sheet_file_instance_paths(root, uuid, file)?);
+        }
+        Some(live)
     }
 }
 
@@ -1214,10 +1220,24 @@ fn locate_sheet_parent(
     parent_uuid: &str,
     project_name: Option<&str>,
 ) -> Result<SheetParent, CallToolResult> {
-    let own_root = |project_name: String| SheetParent {
+    // The parent's own UUID may be new, and not in its file yet.
+    let with_uuids = |roots: Vec<PathBuf>| {
+        roots
+            .into_iter()
+            .map(|root| {
+                let uuid = if super::same_schematic_document(&root, parent_path) {
+                    Some(parent_uuid.to_owned())
+                } else {
+                    super::root_sheet_uuid(&root)
+                };
+                uuid.map(|uuid| (root, uuid))
+            })
+            .collect::<Option<Vec<_>>>()
+    };
+    let own_root = |project_name: String, roots| SheetParent {
+        path: parent_path.to_path_buf(),
         project_name,
-        root_schematic: parent_path.to_path_buf(),
-        root_uuid: parent_uuid.to_owned(),
+        roots,
         instance_paths: vec![format!("/{parent_uuid}")],
         is_root: true,
     };
@@ -1235,8 +1255,11 @@ fn locate_sheet_parent(
     };
     // A root needs no hierarchy walk, which would refuse one that predates
     // root UUIDs before this write could add it.
-    if parent_path.with_extension("kicad_pro").is_file() {
-        return owned_by(project_name_for(parent_path)).map(own_root);
+    let own_project = parent_path.with_extension("kicad_pro");
+    if own_project.is_file() {
+        let (roots, all_listed) = super::project_roots(&own_project);
+        let roots = all_listed.then(|| with_uuids(roots)).flatten();
+        return Ok(own_root(owned_by(project_name_for(parent_path))?, roots));
     }
     let owner = super::resolve_schematic_ownership(parent_path)
         .map_err(|error| error.into_tool_result())?;
@@ -1245,13 +1268,17 @@ fn locate_sheet_parent(
             project_name
                 .map(str::to_owned)
                 .unwrap_or_else(|| project_name_for(parent_path)),
+            with_uuids(vec![parent_path.to_path_buf()]),
         ));
     };
     Ok(SheetParent {
         project_name: owned_by(project_name_for(&owner.project_file))?,
-        is_root: super::same_schematic_document(&owner.root_schematic, parent_path),
-        root_schematic: owner.root_schematic,
-        root_uuid: owner.root_uuid,
+        path: parent_path.to_path_buf(),
+        is_root: owner
+            .roots
+            .iter()
+            .any(|root| super::same_schematic_document(root, parent_path)),
+        roots: with_uuids(owner.roots),
         instance_paths: owner.instance_paths,
     })
 }
@@ -1436,7 +1463,8 @@ fn link_sheets_below(
     );
     let mut relinks = Vec::new();
     for (file, chains) in &below.files {
-        if super::same_schematic_document(file, &located.root_schematic) {
+        // Only a hierarchy that loops leads back to the parent.
+        if super::same_schematic_document(file, &located.path) {
             continue;
         }
         let added: Vec<String> = chains
@@ -6805,5 +6833,160 @@ mod instance_path_lifecycle_tests {
         .await;
         assert_eq!(recorded(&shared), before);
         writable(&shared).unwrap();
+    }
+
+    const OTHER: &str = "0e0e0e0e-fd00-4536-b512-b225e546d529";
+
+    /// The project with a second root sheet, listed the way KiCad 10 lists
+    /// one, that places `file` as "Theirs". Returns that root and the path it
+    /// gives the file.
+    async fn with_second_root_placing(folder: &Path, file: &str) -> (PathBuf, String) {
+        let other = folder.join("other.kicad_sch");
+        let blank = konnect_sexp::schematic::format_blank_schematic();
+        let own = cse::Schematic::from_source(&other, blank.clone())
+            .unwrap()
+            .uuid
+            .unwrap();
+        std::fs::write(&other, blank.replace(&own, OTHER)).unwrap();
+        let project = folder.join("demo.kicad_pro");
+        let mut settings: Value =
+            serde_json::from_str(&std::fs::read_to_string(&project).unwrap()).unwrap();
+        settings["schematic"]["top_level_sheets"] = json!([
+            {"filename": "demo.kicad_sch", "name": "demo", "uuid": ROOT},
+            {"filename": "other.kicad_sch", "name": "other", "uuid": OTHER},
+        ]);
+        std::fs::write(&project, settings.to_string()).unwrap();
+        done(
+            "add_hierarchical_sheet",
+            json!({"schematic": other, "sheet_file": file, "sheet_name": "Theirs"}),
+        )
+        .await;
+        let path = format!("/{OTHER}/{}", sheet_uuid(&other, "Theirs"));
+        (other, path)
+    }
+
+    #[tokio::test]
+    async fn adding_and_deleting_keep_a_shared_files_paths_under_another_root() {
+        let (tmp, root) = project();
+        let shared = tmp.path().join("shared.kicad_sch");
+        let mut live: Vec<String> = recorded(&shared)[0]
+            .1
+            .iter()
+            .map(|(_, path)| path.clone())
+            .collect();
+        assert_eq!(live.len(), 2);
+
+        // Added under the second root: the first root's paths stay.
+        let (other, theirs) = with_second_root_placing(tmp.path(), "shared.kicad_sch").await;
+        live.push(theirs.clone());
+        assert_eq!(recorded(&shared), vec![("R2".to_owned(), demo(&live))]);
+        writable(&shared).unwrap();
+
+        // Added and deleted under the first root: the second root's stays.
+        done(
+            "add_hierarchical_sheet",
+            json!({"schematic": root, "sheet_file": "shared.kicad_sch", "sheet_name": "Third"}),
+        )
+        .await;
+        let mut with_third = live.clone();
+        with_third.push(format!("/{ROOT}/{}", sheet_uuid(&root, "Third")));
+        assert_eq!(
+            recorded(&shared),
+            vec![("R2".to_owned(), demo(&with_third))]
+        );
+        done(
+            "delete_sheet",
+            json!({"schematic": root, "sheet_name": "Third"}),
+        )
+        .await;
+        assert_eq!(recorded(&shared), vec![("R2".to_owned(), demo(&live))]);
+        for name in ["Shared A", "Shared B"] {
+            done(
+                "delete_sheet",
+                json!({"schematic": root, "sheet_name": name}),
+            )
+            .await;
+        }
+        assert_eq!(recorded(&shared), vec![("R2".to_owned(), demo(&[theirs]))]);
+        writable(&shared).unwrap();
+
+        // Deleted under the second root: nothing places it any more.
+        done(
+            "delete_sheet",
+            json!({"schematic": other, "sheet_name": "Theirs"}),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn deleting_under_the_second_root_keeps_the_first_roots_paths() {
+        let (tmp, _root) = project();
+        let shared = tmp.path().join("shared.kicad_sch");
+        let before = recorded(&shared);
+        let (other, _) = with_second_root_placing(tmp.path(), "shared.kicad_sch").await;
+        done(
+            "delete_sheet",
+            json!({"schematic": other, "sheet_name": "Theirs"}),
+        )
+        .await;
+        assert_eq!(recorded(&shared), before);
+        writable(&shared).unwrap();
+    }
+
+    /// Duplicating Mid places Leaf again; the second root places it too.
+    #[tokio::test]
+    async fn duplicating_keeps_a_nested_files_paths_under_another_root() {
+        let (tmp, root, mid) = with_leaf_in_mid().await;
+        let leaf = tmp.path().join("leaf.kicad_sch");
+        let (_, theirs) = with_second_root_placing(tmp.path(), "leaf.kicad_sch").await;
+        done(
+            "duplicate_sheet",
+            json!({"schematic": root, "source_sheet_name": "Mid",
+                   "new_sheet_name": "Mid 2", "new_file": "mid2.kicad_sch"}),
+        )
+        .await;
+        let copy = tmp.path().join("mid2.kicad_sch");
+        let live = [
+            theirs,
+            format!("/{ROOT}/{MID}/{}", sheet_uuid(&mid, "Leaf")),
+            format!(
+                "/{ROOT}/{}/{}",
+                sheet_uuid(&root, "Mid 2"),
+                sheet_uuid(&copy, "Leaf")
+            ),
+        ];
+        assert_eq!(recorded(&leaf), vec![("R3".to_owned(), demo(&live))]);
+        writable(&leaf).unwrap();
+    }
+
+    /// Either root sheet can itself be placed as a sheet, and then keeps the
+    /// path its symbols have as a root.
+    #[tokio::test]
+    async fn placing_a_root_sheet_under_another_root_keeps_its_own_path() {
+        let (tmp, root) = project();
+        let (other, _) = with_second_root_placing(tmp.path(), "shared.kicad_sch").await;
+        let source = std::fs::read_to_string(tmp.path().join("leaf.kicad_sch")).unwrap();
+        let own = cse::Schematic::load(tmp.path().join("leaf.kicad_sch"))
+            .unwrap()
+            .uuid
+            .unwrap();
+        std::fs::write(
+            &other,
+            source
+                .replace(&own, OTHER)
+                .replace(&format!("/{ROOT}/{DELETED_LEAF}"), &format!("/{OTHER}")),
+        )
+        .unwrap();
+        writable(&other).unwrap();
+        done(
+            "add_hierarchical_sheet",
+            json!({"schematic": root, "sheet_file": "other.kicad_sch", "sheet_name": "Other"}),
+        )
+        .await;
+        let live = [
+            format!("/{OTHER}"),
+            format!("/{ROOT}/{}", sheet_uuid(&root, "Other")),
+        ];
+        assert_eq!(recorded(&other), vec![("R3".to_owned(), demo(&live))]);
     }
 }
