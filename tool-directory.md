@@ -123,7 +123,7 @@ and Windows servers do not.
 | `batch_delete_schematic_wire` | Delete multiple wire segments in a single file read/write cycle, pruning the junction dots they leave unjustified. |
 | `split_wire_at_point` | Split a wire at a given point, creating two segments and a junction. |
 | `add_schematic_net_label` | Add a net label (`net_label`, `global_label`, or `hierarchical_label`). |
-| `delete_schematic_net_label` | Delete a net label by net name and position. |
+| `delete_schematic_net_label` | Delete one label by net name and position, or by UUID. `label_type` or `uuid` chooses between labels that share a point. |
 | `rotate_schematic_label` | Rotate a net label to a new angle and update its justify direction. When several labels of that net share the point, give `uuid`. |
 | `move_labels_by_offset` | Move all labels matching a net name by a given X/Y offset. |
 | `batch_rotate_labels` | Rotate multiple labels by net name and position. Labels that could not be rotated are listed in `errors`. |
@@ -157,7 +157,7 @@ and Windows servers do not.
 |------|-------------|
 | `list_schematic_wires` | List all wire segments with start/end coordinates and UUIDs. |
 | `list_schematic_nets` | List all distinct net names from net labels, global labels, and power symbols. |
-| `list_schematic_labels` | List all label instances (net/global/hierarchical) with positions, names, and types. |
+| `list_schematic_labels` | List all net, global, and hierarchical labels with positions, net names, types, and UUIDs (usable with `batch_delete`). |
 | `get_net_connections` | Get all pins and labels connected to a named net. |
 | `get_net_connectivity` | Build the full connectivity graph for a net using union-find. Returns wires, labels, and T-junction locations. |
 | `get_pin_connections` | Get the net connected to a specific pin by tracing wires from the pin endpoint. |
