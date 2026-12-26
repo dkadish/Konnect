@@ -95,7 +95,7 @@ pub fn tools() -> Vec<ToolDef> {
                 "type": "object",
                 "properties": {
                     "output": { "type": "string", "description": "Output .kicad_mod file path" },
-                    "name": { "type": "string", "description": "Footprint name" },
+                    "name": { "type": "string", "description": "Footprint name. KiCad does not allow % $ < > \" \\ / : in it." },
                     "description": { "type": "string", "description": "Footprint description (optional)" },
                     "pads": {
                         "type": "array",
@@ -599,8 +599,8 @@ fn build_model_sexp(args: &serde_json::Value) -> String {
     let (sx, sy, sz) = xyz("scale", 1.0);
     let (rx, ry, rz) = xyz("rotate", 0.0);
     format!(
-        "\n  (model \"{}\"\n    (offset (xyz {} {} {}))\n    (scale (xyz {} {} {}))\n    (rotate (xyz {} {} {}))\n  )",
-        path, ox, oy, oz, sx, sy, sz, rx, ry, rz
+        "\n  (model {}\n    (offset (xyz {} {} {}))\n    (scale (xyz {} {} {}))\n    (rotate (xyz {} {} {}))\n  )",
+        quote_string(path), ox, oy, oz, sx, sy, sz, rx, ry, rz
     )
 }
 
@@ -713,8 +713,8 @@ fn build_footprint_graphics(args: &serde_json::Value, name: &str, pads: &[PadGeo
         cx, cmin_y - 1.0
     ));
     s.push_str(&format!(
-        "\n  (fp_text value \"{}\" (at {:.4} {:.4} 0) (layer \"F.Fab\") (effects (font (size 1 1) (thickness 0.15))))",
-        name, cx, cmax_y + 1.0
+        "\n  (fp_text value {} (at {:.4} {:.4} 0) (layer \"F.Fab\") (effects (font (size 1 1) (thickness 0.15))))",
+        quote_string(name), cx, cmax_y + 1.0
     ));
 
     s
@@ -734,6 +734,14 @@ async fn handle_create_footprint(
         Ok(v) => v,
         Err(e) => return Ok(e),
     };
+    // KiCad's own rule (`FOOTPRINT::IsLibNameValid`). Unlike a symbol name, a
+    // footprint name has no token form that could stand in for these.
+    if name.contains(|c: char| c.is_control() || "%$<>\"\\/:".contains(c)) {
+        return Ok(invalid_library_argument(
+            "name",
+            "KiCad does not allow % $ < > \" \\ / : or control characters in a footprint name",
+        ));
+    }
     let description = args["description"].as_str().unwrap_or("");
 
     let pads_val = match require_array(args, "pads") {
@@ -818,8 +826,16 @@ async fn handle_create_footprint(
         };
 
         pad_sexp.push_str(&format!(
-            "\n  (pad \"{}\" {} {} {} (size {} {}) {} {} {})",
-            number, pad_type, shape, at, w, h, layers, drill_sexp, roundrect_ratio
+            "\n  (pad {} {} {} {} (size {} {}) {} {} {})",
+            quote_string(&number),
+            pad_type,
+            shape,
+            at,
+            w,
+            h,
+            layers,
+            drill_sexp,
+            roundrect_ratio
         ));
         pad_geoms.push(PadGeom {
             number,
@@ -846,8 +862,8 @@ async fn handle_create_footprint(
     };
 
     let content = format!(
-        "(footprint \"{}\"\n  (version 20240108)\n  (generator \"konnect\")\n  (layer \"F.Cu\")\n  (descr \"{}\")\n  (attr {}){}{}{}\n)",
-        name, description, attr, pad_sexp, graphics, model_sexp
+        "(footprint {}\n  (version 20240108)\n  (generator \"konnect\")\n  (layer \"F.Cu\")\n  (descr {})\n  (attr {}){}{}{}\n)",
+        quote_string(name), quote_string(description), attr, pad_sexp, graphics, model_sexp
     );
 
     // Ensure parent directory exists
@@ -6845,6 +6861,51 @@ mod tests {
             konnect_sexp::parser::parse_sexp(&c).is_ok(),
             "generated footprint doesn't parse"
         );
+    }
+
+    /// KiCad 10.0.8 reads each of these escaped values back unchanged, and
+    /// cannot load the library at all when a quote is written as it is.
+    #[tokio::test]
+    async fn create_footprint_escapes_every_text_value() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path().join("ESC.kicad_mod");
+        let text = "A\"B\\nC)(";
+        let args = json!({
+            "output": out.to_string_lossy(), "name": "ESC (1)", "description": text,
+            "pads": [{"number": text, "type": "smd", "shape": "rect",
+                      "x": 0.0, "y": 0.0, "width": 1.0, "height": 1.0}],
+            "model": {"path": text}
+        });
+        let result = handle_create_footprint(&args, &test_ctx()).await.unwrap();
+        assert!(!result.is_error, "{result:?}");
+
+        let written = std::fs::read_to_string(&out).unwrap();
+        let root = parse_sexp(&written).unwrap();
+        let first = |tag: &str| root.find(tag).and_then(|node| node.get(1)?.as_str());
+        assert_eq!(root.get(1).and_then(SexpNode::as_str), Some("ESC (1)"));
+        assert_eq!(first("descr"), Some(text), "{written}");
+        assert_eq!(first("pad"), Some(text), "{written}");
+        assert_eq!(first("model"), Some(text), "{written}");
+        assert_eq!(root.find_all("pad").len(), 1);
+    }
+
+    /// The characters `FOOTPRINT::IsLibNameValid` rejects in KiCad 10.
+    #[tokio::test]
+    async fn create_footprint_refuses_a_name_kicad_cannot_store() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path().join("new").join("NAMED.kicad_mod");
+        for character in ['%', '$', '<', '>', '"', '\\', '/', ':', '\t', '\n', '\r'] {
+            let args = json!({
+                "output": out.to_string_lossy(), "name": format!("A{character}B"),
+                "pads": [{"number": "1", "type": "smd", "shape": "rect",
+                          "x": 0.0, "y": 0.0, "width": 1.0, "height": 1.0}]
+            });
+            let result = handle_create_footprint(&args, &test_ctx()).await.unwrap();
+            assert!(result.is_error, "{character:?}: {result:?}");
+            let body: serde_json::Value = serde_json::from_str(&result_text(&result)).unwrap();
+            assert_eq!(body["error"]["field"], "name", "{body}");
+        }
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
     }
 
     #[test]
