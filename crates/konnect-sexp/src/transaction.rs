@@ -419,6 +419,51 @@ pub fn recover_file_transaction(
     recover_journal(&root, &path)
 }
 
+/// Undo one persisted transaction: every target already at its replacement
+/// returns to its before image, and the journal is removed.
+///
+/// For a caller whose [`try_commit_file_transaction`] failed after `journal`
+/// reached disk and that must leave its files as they were. If this fails too,
+/// the journal stays, so each target can still be recovered forward.
+///
+/// # Errors
+///
+/// The same errors as [`recover_file_transactions`]; nothing is restored when
+/// any target holds other content.
+pub fn roll_back_file_transaction(
+    journal_directory: impl AsRef<Path>,
+    journal: &Path,
+) -> Result<(), SexpError> {
+    let root = canonical_directory(journal_directory.as_ref())?;
+    let entries = read_validated_journal(&root, journal)?.entries;
+    let _locks = lock_entries(&root, &entries)?;
+    let mut applied = Vec::new();
+    for entry in &entries {
+        let path = root.join(&entry.path);
+        match current_content(&path)? {
+            current if current == entry.expected => {}
+            Some(current) if current == entry.replacement => {
+                ensure_kicad_design_document_is_closed(&path)?;
+                applied.push((path, entry));
+            }
+            _ => {
+                return Err(transaction_conflict(
+                    journal,
+                    &path,
+                    "content matches neither the before image nor replacement",
+                ))
+            }
+        }
+    }
+    for (path, entry) in applied {
+        match &entry.expected {
+            Some(before) => write_atomic_unlocked(&path, before)?,
+            None => std::fs::remove_file(&path)?,
+        }
+    }
+    remove_journal(journal)
+}
+
 /// Make one unrecoverable journal inactive without modifying any target file.
 ///
 /// Valid journals may be abandoned only when at least one target is divergent;
@@ -929,6 +974,55 @@ mod tests {
         let active = inspect_file_transactions(directory.path()).unwrap();
         assert_eq!(active.len(), 1);
         assert_eq!(active[0].journal, journal);
+
+        roll_back_file_transaction(directory.path(), &journal).expect("rolls back");
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), "a before");
+        assert_eq!(std::fs::read_to_string(&second).unwrap(), "b before");
+        assert!(!journal.exists());
+    }
+
+    fn write_test_journal(
+        root: &Path,
+        name: &str,
+        expected: Option<&str>,
+        replacement: &str,
+    ) -> (PathBuf, PathBuf) {
+        let journal = Journal {
+            version: JOURNAL_VERSION,
+            id: "roll-back".to_owned(),
+            entries: vec![JournalEntry {
+                path: name.into(),
+                expected: expected.map(str::to_owned),
+                replacement: replacement.to_owned(),
+            }],
+        };
+        let root = root.canonicalize().unwrap();
+        let path = journal_path(&root, &journal.id);
+        persist_journal(&path, &journal).unwrap();
+        (path, root.join(name))
+    }
+
+    #[test]
+    fn rolling_back_keeps_content_the_transaction_never_wrote() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let (journal, target) =
+            write_test_journal(directory.path(), "root.kicad_sch", Some("before"), "after");
+        std::fs::write(&target, "saved meanwhile").unwrap();
+        roll_back_file_transaction(directory.path(), &journal)
+            .expect_err("divergent content is refused");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "saved meanwhile");
+        assert!(journal.exists());
+    }
+
+    #[test]
+    fn rolling_back_removes_a_file_the_transaction_created() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let (journal, target) =
+            write_test_journal(directory.path(), "root.kicad_sch", None, "after");
+        std::fs::write(&target, "after").unwrap();
+        roll_back_file_transaction(directory.path(), &journal).expect("rolls back");
+        assert!(!target.exists());
+        assert!(!journal.exists());
     }
 
     #[cfg(unix)]

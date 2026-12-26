@@ -27,10 +27,35 @@ Three refusals now come before anything moves:
   cannot be recovered. Use `konnect transaction status` to inspect it.
 
 When the outcome cannot be proven, the call returns
-`mutation_outcome_uncertain`. This happens when the transaction fails after its
-journal was written (the `path` is that journal, and the files stay renamed), or
-when undoing the renames fails. Arguments and the success response are unchanged
-(#851).
+`mutation_outcome_uncertain`. This happens when the rewrite fails part-way and
+the files cannot be restored (the `path` is the transaction's journal, and the
+files stay renamed), or when undoing the renames fails. A rewrite that fails
+part-way and can be restored leaves the project under its old name. Arguments
+are unchanged (#851).
+
+## Unreleased: `rename_project` covers the board and sheets in other folders (patch release)
+
+`rename_project` now rewrites two references it used to leave behind:
+
+- the board's `(sheetfile "NAME.kicad_sch")` entries, which footprints on the
+  root sheet carry. A nested sheet that happens to have the same filename is
+  told apart by the footprint's `path`;
+- `(project "NAME"` in every sheet the hierarchy reaches, whatever folder it is
+  in, including any other root under `top_level_sheets`. Before, only sheets
+  directly in the project folder were rewritten, and KiCad read the symbols on
+  the others as unannotated.
+
+It refuses, in the dry run too, when a reachable sheet cannot be read or
+parsed, since the sheets below it would be unknown. A sheet file that does not
+exist is listed in the new `missing_sheets` field instead. The board check is
+now the one other board edits use, so a board that KiCad reports open over IPC
+refuses the rename as well as one with a lock file.
+
+In the response, `content_rewrites` lists every file considered, with a count
+of 0 where nothing changed, as the dry run already did. `file` is relative to
+the project folder, so a sheet in a subfolder reads `sub/child.kicad_sch`. If
+only the containing folder could not be renamed, the call succeeds and
+`directory_error` says why.
 
 ## Unreleased: omitted rectangular symbol pin coordinates are distributed (patch release)
 
