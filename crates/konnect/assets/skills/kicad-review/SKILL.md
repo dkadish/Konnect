@@ -227,6 +227,11 @@ diagnostics and unevaluated coverage, and do not describe the design as ready,
 passing, clean, or looking good. Findings gathered before the coverage gap are
 still valid and should still be reported.
 
+The response holds the most serious findings that fit in 20,000 characters, plus
+`findings_by_rule` counts for all of them. When `findings_page.omitted` is not
+zero, say so, and read the rest by passing `findings_page.next_offset` as
+`offset`, or by setting `output` to a `.json` path and reading that file.
+
 Collect direct `run_erc`, `get_drc_violations`, short, and connectivity evidence
 separately. Then compare the aggregate findings with that stronger evidence and
 report any disagreement.
