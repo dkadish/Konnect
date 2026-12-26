@@ -59,10 +59,13 @@ pub fn tools() -> Vec<ToolDef> {
         tool!(
             "save_project",
             "Save the currently open PCB board file via KiCAD IPC. \
-             Requires KiCAD to be running with IPC enabled.",
+             Requires KiCAD to be running with IPC enabled. Pass board to save that exact \
+             board, which is required when launch_kicad_ui opened it in a PCB editor of its own.",
             json!({
                 "type": "object",
-                "properties": {},
+                "properties": {
+                    "board": { "type": "string", "description": "Path to the open .kicad_pcb file to save; omit for the only open board" }
+                },
                 "required": []
             }),
             |args, ctx| async move { handle_save_project(args, ctx).await }
@@ -308,7 +311,11 @@ async fn handle_open_project(
         Ok(requested) => requested,
         Err(error) => return Ok(error),
     };
-    let ipc = konnect_ipc::KiCadIpcClient::new(&ctx.config.ipc_address);
+    let ipc_address = match &requested {
+        Some((_, board)) => ctx.ipc_address_for(board),
+        None => ctx.config.ipc_address.clone(),
+    };
+    let ipc = konnect_ipc::KiCadIpcClient::new(&ipc_address);
     let ping = ipc.ping_outcome();
     let connected = ping.is_responsive();
     let (open_boards, open_boards_error) = if connected {
@@ -365,7 +372,7 @@ async fn handle_open_project(
     Ok(CallToolResult::json(&json!({
         "kicad_ui_running": connected,
         "ipc_available": connected,
-        "ipc_address": ctx.config.ipc_address,
+        "ipc_address": ipc_address,
         "ipc_failure": crate::tools::ipc_failure_evidence(&ping),
         "open_board_count": open_boards.len(),
         "open_boards": open_boards,
@@ -412,9 +419,24 @@ fn unanswered_message(ping: &konnect_ipc::PingOutcome) -> &'static str {
 }
 
 async fn handle_save_project(
-    _args: &serde_json::Value,
+    args: &serde_json::Value,
     ctx: &ToolContext,
 ) -> anyhow::Result<CallToolResult> {
+    if !args["board"].is_null() {
+        let board = get_path(args, "board")?;
+        let saved =
+            super::with_board_ipc_classified(ctx, &board, |client, _| client.save_board()).await?;
+        return Ok(match saved {
+            Ok(()) => CallToolResult::text("Board saved successfully."),
+            Err(konnect_ipc::IpcFailure::Target { error, .. }) => {
+                super::ipc_target_error_result(&error)
+            }
+            Err(failure) => CallToolResult::error(format!(
+                "KiCad did not confirm saving '{}': {failure}",
+                board.display()
+            )),
+        });
+    }
     let ipc = konnect_ipc::KiCadIpcClient::new(&ctx.config.ipc_address);
     ipc.save_board()?;
     Ok(CallToolResult::text("Board saved successfully."))

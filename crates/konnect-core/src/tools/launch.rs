@@ -29,8 +29,18 @@ const STDERR_DRAIN: Duration = Duration::from_millis(500);
 pub(crate) struct Launch {
     name: &'static str,
     child: tokio::process::Child,
-    tail: Arc<Mutex<VecDeque<String>>>,
-    forwarder: Option<tokio::task::JoinHandle<()>>,
+    stderr: Stderr,
+}
+
+/// Where an application's stderr goes.
+enum Stderr {
+    /// Through a pipe this server reads and logs.
+    Forwarded {
+        tail: Arc<Mutex<VecDeque<String>>>,
+        forwarder: Option<tokio::task::JoinHandle<()>>,
+    },
+    /// Into an unnamed temporary file, read only once the application is gone.
+    File(std::fs::File),
 }
 
 /// Spawns `cmd` as `name`, sending each stderr line to `log`.
@@ -76,12 +86,67 @@ pub(crate) fn spawn(
     Ok(Launch {
         name,
         child,
-        tail,
-        forwarder,
+        stderr: Stderr::Forwarded { tail, forwarder },
     })
 }
 
+/// Spawns `cmd` as `name` for an application that must survive this server.
+///
+/// [`spawn`] reads stderr through a pipe, and a pipe whose reader has exited
+/// kills whoever writes to it next. KiCad can hold unsaved work, so it gets a
+/// file instead, and on Unix its own process group, so that a signal sent to
+/// the server's group does not reach it.
+pub(crate) fn spawn_independent(
+    mut cmd: std::process::Command,
+    name: &'static str,
+) -> std::io::Result<Launch> {
+    let stderr = tempfile::tempfile()?;
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(stderr.try_clone()?);
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    let child = tokio::process::Command::from(cmd).spawn()?;
+    Ok(Launch {
+        name,
+        child,
+        stderr: Stderr::File(stderr),
+    })
+}
+
+/// The last lines of a finished application's stderr file, cut as the
+/// forwarder cuts them.
+fn file_tail(file: &mut std::fs::File) -> String {
+    use std::io::{Read, Seek, SeekFrom};
+    // Every quoted line at its longest in four-byte characters fits in this.
+    const WINDOW: u64 = (STDERR_TAIL_LINES * STDERR_LINE_CHARS * 4) as u64;
+    let mut bytes = Vec::new();
+    let read = file
+        .seek(SeekFrom::End(0))
+        .and_then(|length| file.seek(SeekFrom::Start(length.saturating_sub(WINDOW))))
+        .and_then(|_| file.read_to_end(&mut bytes));
+    if read.is_err() {
+        return String::new();
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    let mut lines: Vec<String> = text
+        .lines()
+        .rev()
+        .map(str::trim_end)
+        .filter(|line| !line.is_empty())
+        .take(STDERR_TAIL_LINES)
+        .map(|line| line.chars().take(STDERR_LINE_CHARS).collect())
+        .collect();
+    lines.reverse();
+    lines.join("\n")
+}
+
 impl Launch {
+    /// The operating system's process id, while the application is running.
+    pub(crate) fn id(&self) -> Option<u32> {
+        self.child.id()
+    }
+
     /// Waits up to `window` for the application to exit. `Ok` means it is
     /// still running; an exit is reported with its status and stderr tail.
     pub(crate) async fn watch(&mut self, window: Duration) -> Result<(), String> {
@@ -97,14 +162,17 @@ impl Launch {
             Ok(status) => status,
             Err(e) => return format!("Failed to check the {} process: {e}", self.name),
         };
-        if let Some(forwarder) = self.forwarder.take() {
-            let _ = tokio::time::timeout(STDERR_DRAIN, forwarder).await;
-        }
-        let tail = self
-            .tail
-            .lock()
-            .map(|mut tail| tail.make_contiguous().join("\n"))
-            .unwrap_or_default();
+        let tail = match &mut self.stderr {
+            Stderr::Forwarded { tail, forwarder } => {
+                if let Some(forwarder) = forwarder.take() {
+                    let _ = tokio::time::timeout(STDERR_DRAIN, forwarder).await;
+                }
+                tail.lock()
+                    .map(|mut tail| tail.make_contiguous().join("\n"))
+                    .unwrap_or_default()
+            }
+            Stderr::File(file) => file_tail(file),
+        };
         let name = self.name;
         if tail.is_empty() {
             format!("{name} exited during startup ({status}) with no stderr output.")
@@ -217,5 +285,44 @@ mod tests {
             .expect("still starting");
         let err = app.watch(Duration::from_secs(10)).await.unwrap_err();
         assert!(err.contains('3') && err.ends_with("gone"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn an_independent_app_that_exits_is_quoted_the_same_way() {
+        let err = spawn_independent(
+            sh("i=1; while [ $i -le 30 ]; do echo line$i >&2; i=$((i+1)); done; exit 7"),
+            "Test app",
+        )
+        .expect("sh spawns")
+        .watch(Duration::from_secs(10))
+        .await
+        .unwrap_err();
+        assert!(err.contains('7'), "exit status missing: {err}");
+        assert!(err.contains("line11\n") && err.ends_with("line30"), "{err}");
+        assert!(!err.contains("line10\n"), "{err}");
+    }
+
+    /// The MCP client can restart the server at any time, and a KiCad it
+    /// launched may hold unsaved work. Writing to a pipe nobody reads any more
+    /// would kill it.
+    #[test]
+    fn an_independent_app_survives_the_server_and_can_still_write_stderr() {
+        let dir = tempfile::tempdir().unwrap();
+        let alive = dir.path().join("alive");
+        let mut cmd = sh("sleep 0.5; echo warning >&2; echo more >&2; : > \"$ALIVE\"");
+        cmd.env("ALIVE", &alive);
+        let server = tokio::runtime::Runtime::new().unwrap();
+        server.block_on(async {
+            spawn_independent(cmd, "Test app").expect("sh spawns");
+        });
+        drop(server);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !alive.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the app died with the server"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 }

@@ -2995,6 +2995,28 @@ pub(crate) mod board_mock {
         }
     }
 
+    /// A project manager with no PCB editor open: it answers pings and has no
+    /// handler for anything about a board.
+    pub fn spawn_project_manager() -> MockIpcServer {
+        MockIpcServer::spawn("project-manager", |request| {
+            let ping = request
+                .message
+                .is_some_and(|command| command.type_url.ends_with("Ping"));
+            kiapi::common::ApiResponse {
+                status: Some(kiapi::common::ApiResponseStatus {
+                    status: if ping {
+                        kiapi::common::ApiStatusCode::AsOk
+                    } else {
+                        kiapi::common::ApiStatusCode::AsUnhandled
+                    } as i32,
+                    error_message: String::new(),
+                }),
+                header: None,
+                message: None,
+            }
+        })
+    }
+
     /// One open PCB document in the form KiCad sends: a `board_filename` and,
     /// when the name is relative, the project directory that places it.
     pub fn board_document(filename: &str) -> kiapi::common::types::DocumentSpecifier {

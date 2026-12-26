@@ -19,6 +19,27 @@ for wiring. Custom `graphics` still require explicit coordinates and glyphs
 that fit retain their established layout. Tool schemas and response shapes are
 unchanged; this does not infer electrical pin roles or redesign a supplied layout.
 
+## Unreleased: `launch_kicad_ui` opens a board, and says whether one is ready (minor release)
+
+`launch_kicad_ui` accepts `board`, the path of a `.kicad_pcb` file. It opens
+that board in KiCad's standalone PCB editor and returns success only once an
+editor names that exact board as open (`board_ready: true`). Running out of
+`timeout_seconds`, or an editor that exits first, is an `editor_unavailable`
+error. Nothing is launched when a reachable KiCad already holds the board
+(`already_open: true`), when an editor started by an earlier call is still
+coming up, or when the board's lock file exists while KiCad is running.
+`board` and `project` cannot be combined.
+
+An editor started beside a running project manager serves its own IPC endpoint
+(`api-<pid>.sock`). Konnect finds it, and every tool that takes that board's
+path then uses it for as long as that editor runs. Other boards, and tools that
+take no board path, keep using the configured endpoint. `save_project` gained an
+optional `board` so that such a board can be saved.
+
+Without `board`, the response gains `board_ready`. `ipc_ready: true` only ever
+meant that some KiCad window answered; with the project manager alone it now
+comes with `board_ready: false` and a `note`. Existing fields are unchanged.
+
 ## Unreleased: `launch_kicad_ui` reports a KiCad that exits during startup (patch release)
 
 `launch_kicad_ui` used to return `launched: true` as soon as the KiCad process
@@ -36,8 +57,9 @@ are unchanged.
 
 KiCad no longer inherits the server's stdin and stdout, which carry the stdio
 transport's JSON-RPC stream. Both are `/dev/null` (`NUL` on Windows). KiCad's
-stderr is read by the server and written to the server log as `kicad`
-warnings, so that output now stops when the server exits (#764).
+stderr goes to an unnamed temporary file rather than a pipe, so that a KiCad
+with unsaved work outlives the server; it no longer appears in the server log
+(#764).
 
 ## Unreleased: project-file writers refuse while KiCad holds the board (patch release)
 

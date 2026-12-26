@@ -120,6 +120,13 @@ first, or restart the Konnect server (in most clients, reconnect the MCP
 server) once KiCad is up — or set `ipc_address` explicitly, which never depends
 on ordering.
 
+`launch_kicad_ui` with `board` is the exception. It looks again, across every
+KiCad endpoint of this user, and tools that take that board's path then use the
+endpoint its editor answered at. KiCad gives the default path to whichever
+window started first; a PCB editor started beside the project manager listens on
+`api-<pid>.sock` in the same directory. Tools that take no board path still ask
+the address resolved at startup.
+
 Where the probe looks differs by platform, because the endpoint does. On Linux
 and macOS the socket is a filesystem entry and its metadata is read. On Windows
 KiCad's `ipc://` endpoint is a **named pipe**, which has no filesystem presence
