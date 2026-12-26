@@ -1708,57 +1708,73 @@ pub fn lib_symbol_not_found_error(
 /// Insert a symbol definition into the schematic's lib_symbols section.
 /// Creates the lib_symbols section if it doesn't exist. Skips if already present.
 ///
-/// Returns `false` when `lib_id` cannot be resolved — callers must surface
-/// that as an error rather than writing a definition-less instance (#34).
-#[must_use]
+/// Returns the error to report when `lib_id` cannot be resolved or the file has
+/// no place for a definition. `content` is then unchanged, and callers must not
+/// write a definition-less instance (#34).
 pub fn ensure_lib_symbol_in_schematic(
     content: &mut String,
     lib_id: &str,
     src: &dyn konnect_schematic_editor::library::SymbolLibrarySource,
-) -> bool {
-    // Check if already present
-    let lib_id_check = format!("(symbol \"{}\"", lib_id);
-    if content.contains(&lib_id_check) {
-        return true;
+) -> Result<(), CallToolResult> {
+    use konnect_sexp::writer::{find_direct_child_blocks, with_line_endings_of};
+
+    let items = find_direct_child_blocks(content, "kicad_sch");
+    let tag = |&(start, end): &(usize, usize)| {
+        content[start + 1..end]
+            .split(|c: char| c.is_whitespace() || matches!(c, '(' | ')'))
+            .next()
+            .unwrap_or("")
+    };
+    let section = items.iter().find(|item| tag(item) == "lib_symbols");
+
+    if let Some(&(start, end)) = section {
+        let section = &content[start..end];
+        if find_direct_child_blocks(section, "lib_symbols")
+            .iter()
+            .any(|&(s, e)| lib_symbol_name(&section[s..e]) == Some(lib_id))
+        {
+            return Ok(());
+        }
     }
 
     // Flattened: a derived symbol must be embedded with its parent's units
     // copied in, not as a stub kicad-cli can't netlist (#35).
-    let sym_def = match konnect_schematic_editor::library::resolve_lib_symbol_flattened(lib_id, src)
-    {
-        Some(s) => s,
-        None => return false,
+    let Some(sym_def) =
+        konnect_schematic_editor::library::resolve_lib_symbol_flattened(lib_id, src)
+    else {
+        return Err(lib_symbol_not_found_error(lib_id, src));
     };
+    let definition = format!("\n{}\n\t", indent_lib_symbol(&sym_def));
 
-    // Ensure lib_symbols section exists
-    if !content.contains("(lib_symbols") {
-        if let Some(insert_after) = content.find(")\n") {
-            content.insert_str(insert_after + 2, "\n\t(lib_symbols\n\t)\n");
+    let (at, text) = match section {
+        // Before the section's closing bracket.
+        Some(&(_, end)) => (end - 1, definition),
+        // KiCad writes the section after these.
+        None => {
+            let header = items.iter().take_while(|item| {
+                matches!(
+                    tag(item),
+                    "version"
+                        | "generator"
+                        | "generator_version"
+                        | "uuid"
+                        | "paper"
+                        | "title_block"
+                )
+            });
+            let Some(&(_, end)) = header.last() else {
+                return Err(CallToolResult::error(format!(
+                    "Cannot embed '{lib_id}': the schematic does not start with the header \
+                     KiCad writes, so there is no place for its lib_symbols section. \
+                     Nothing was changed."
+                )));
+            };
+            (end, format!("\n\t(lib_symbols{definition})"))
         }
-    }
-
-    // Find the closing paren of lib_symbols and insert before it
-    if let Some(ls_start) = content.find("(lib_symbols") {
-        let mut depth = 0i32;
-        let mut ls_end = ls_start;
-        for (i, ch) in content[ls_start..].char_indices() {
-            match ch {
-                '(' => depth += 1,
-                ')' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        ls_end = ls_start + i;
-                        break;
-                    }
-                }
-                _ => {}
-            }
-        }
-        let embedded = format!("\n{}\n\t", indent_lib_symbol(&sym_def));
-        let embedded = konnect_sexp::writer::with_line_endings_of(content, &embedded);
-        content.insert_str(ls_end, &embedded);
-    }
-    true
+    };
+    let text = with_line_endings_of(content, &text).into_owned();
+    content.insert_str(at, &text);
+    Ok(())
 }
 
 /// A resolved library definition indented to sit inside `lib_symbols`. Shared
@@ -3143,5 +3159,89 @@ mod ipc_failure_evidence_tests {
         });
         assert_eq!(evidence["kind"], "request_failed");
         assert_eq!(evidence["message"], "AS_NOT_READY");
+    }
+}
+
+#[cfg(test)]
+mod embed_lib_symbol_tests {
+    use super::*;
+
+    /// `Lib:Part`, resolvable from a folder of its own.
+    fn library() -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Lib.kicad_sym");
+        std::fs::write(
+            &path,
+            "(kicad_symbol_lib\n\t(version 20251024)\n\t(generator \"test\")\n\t(symbol \"Part\"\n\t\t(property \"Reference\" \"U\"\n\t\t\t(at 0 0 0)\n\t\t)\n\t)\n)\n",
+        )
+        .unwrap();
+        (dir, path)
+    }
+
+    fn embedded_names(content: &str) -> Vec<String> {
+        let tree = konnect_sexp::parse_sexp(content).unwrap();
+        let sections = tree.find_all("lib_symbols");
+        assert_eq!(sections.len(), 1, "{content}");
+        sections[0]
+            .find_all("symbol")
+            .iter()
+            .map(|symbol| symbol.get(1).unwrap().as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    /// `source` with `Lib:Part` embedded, checked for LF and CRLF alike.
+    fn embed(source: &str) -> String {
+        let (_dir, path) = library();
+        let src = move |_: &str| vec![path.clone()];
+        let run = |source: &str| {
+            let mut content = source.to_owned();
+            ensure_lib_symbol_in_schematic(&mut content, "Lib:Part", &src).unwrap();
+            let once = content.clone();
+            ensure_lib_symbol_in_schematic(&mut content, "Lib:Part", &src).unwrap();
+            assert_eq!(content, once, "embedded twice");
+            content
+        };
+        let lf = run(source);
+        assert_eq!(run(&source.replace('\n', "\r\n")), lf.replace('\n', "\r\n"));
+        lf
+    }
+
+    #[test]
+    fn a_missing_section_is_created_with_either_line_ending() {
+        let after = embed(
+            "(kicad_sch\n\t(version 20260306)\n\t(generator \"eeschema\")\n\t(paper \"A4\")\n\t(symbol\n\t\t(lib_id \"Lib:Part\")\n\t)\n)\n",
+        );
+        assert_eq!(embedded_names(&after), ["Lib:Part"]);
+    }
+
+    #[test]
+    fn a_section_is_created_in_a_file_on_one_line() {
+        let after = embed("(kicad_sch (version 20260306) (generator \"x\") (paper \"A4\"))\n");
+        assert_eq!(embedded_names(&after), ["Lib:Part"]);
+    }
+
+    #[test]
+    fn brackets_in_text_do_not_move_the_definition() {
+        for text in ["pull up :)", "open (", "(lib_symbols"] {
+            let after = embed(&format!(
+                "(kicad_sch\n\t(version 20260306)\n\t(title_block\n\t\t(title \"{text}\")\n\t)\n\t(lib_symbols\n\t\t(symbol \"Lib:Other\"\n\t\t\t(property \"Description\" \"{text}\")\n\t\t)\n\t)\n)\n"
+            ));
+            assert_eq!(embedded_names(&after), ["Lib:Other", "Lib:Part"], "{text}");
+        }
+    }
+    #[test]
+    fn a_definition_that_cannot_be_saved_is_an_error() {
+        let (_dir, path) = library();
+        let src = move |_: &str| vec![path.clone()];
+        for (source, lib_id, why) in [
+            ("(kicad_sch)\n", "Lib:Part", "no place"),
+            ("(kicad_sch (version 1))\n", "Lib:Absent", "not found"),
+        ] {
+            let mut content = source.to_owned();
+            let error = ensure_lib_symbol_in_schematic(&mut content, lib_id, &src).unwrap_err();
+            assert!(error.is_error);
+            assert!(format!("{:?}", error.content).contains(why), "{error:?}");
+            assert_eq!(content, source);
+        }
     }
 }
