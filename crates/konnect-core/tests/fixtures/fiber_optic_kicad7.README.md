@@ -8,6 +8,10 @@ curl -O https://gitlab.com/kicad/libraries/kicad-symbols/-/raw/7.0.10/Fiber_Opti
 sha256 52d86587d04bf71e5d9ebeffcbb259c0de8d5d7dce114f0f2a6b7cbcb7b9d0ab
 ```
 
+The KiCad libraries are licensed under CC-BY-SA 4.0 with an exception for use in
+designs (<https://www.kicad.org/libraries/license/>). The edited and resaved
+copies below are derived from that file, under the same licence.
+
 It is in the KiCad 6/7 format (`version 20220914`), which has no
 `Description` field. The description lives in a `ki_description` property, so
 `set_symbol_properties` has to edit that property for a new description to
