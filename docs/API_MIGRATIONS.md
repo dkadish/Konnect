@@ -3,6 +3,60 @@
 Konnect's tool schemas are public API. This file records intentional argument
 removals and the supported replacement workflow.
 
+## Unreleased: `rename_project` refuses a file that changed mid-rename (patch release)
+
+`rename_project` used to read each file it rewrites and write it back
+unconditionally. If KiCad or another writer saved one of them in between, the
+rename replaced that save with the older copy plus the new name, and reported
+success.
+
+It now reads every file before renaming any, and rewrites them in one journaled
+transaction that replaces a file only if it still holds what was read. If one
+changed, or KiCad opened one under its new name, nothing is rewritten, the
+renames are undone, and the call returns `conflict` naming that file under its
+old name. Retry the rename. As with other writes, a KiCad lock on a board
+returns `unsafe_file_fallback` rather than `conflict`.
+
+Three refusals now come before anything moves:
+
+- KiCad holds one of the files under its old name (a `~NAME.kicad_sch.lck` or
+  `~NAME.kicad_pcb.lck` beside it). Its next save would recreate the old name,
+  outside the renamed project. Close the project in KiCad first.
+- A file cannot be read.
+- A `.konnect-transaction-*.json` journal left by an earlier interrupted call
+  cannot be recovered. Use `konnect transaction status` to inspect it.
+
+When the outcome cannot be proven, the call returns
+`mutation_outcome_uncertain`. This happens when the rewrite fails part-way and
+the files cannot be restored (the `path` is the transaction's journal, and the
+files stay renamed), or when undoing the renames fails. A rewrite that fails
+part-way and can be restored leaves the project under its old name. Arguments
+are unchanged (#851).
+
+## Unreleased: `rename_project` covers the board and sheets in other folders (patch release)
+
+`rename_project` now rewrites two references it used to leave behind:
+
+- the board's `(sheetfile "NAME.kicad_sch")` entries, which footprints on the
+  root sheet carry. A nested sheet that happens to have the same filename is
+  told apart by the footprint's `path`;
+- `(project "NAME"` in every sheet the hierarchy reaches, whatever folder it is
+  in, including any other root under `top_level_sheets`. Before, only sheets
+  directly in the project folder were rewritten, and KiCad read the symbols on
+  the others as unannotated.
+
+It refuses, in the dry run too, when a reachable sheet cannot be read or
+parsed, since the sheets below it would be unknown. A sheet file that does not
+exist is listed in the new `missing_sheets` field instead. The board check is
+now the one other board edits use, so a board that KiCad reports open over IPC
+refuses the rename as well as one with a lock file.
+
+In the response, `content_rewrites` lists every file considered, with a count
+of 0 where nothing changed, as the dry run already did. `file` is relative to
+the project folder, so a sheet in a subfolder reads `sub/child.kicad_sch`. If
+only the containing folder could not be renamed, the call succeeds and
+`directory_error` says why.
+
 ## Unreleased: omitted rectangular symbol pin coordinates are distributed (patch release)
 
 `create_symbol` no longer places every coordinate-less rectangular-unit pin at
