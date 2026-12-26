@@ -3,6 +3,18 @@
 Konnect's tool schemas are public API. This file records intentional argument
 removals and the supported replacement workflow.
 
+## Unreleased: schematic edits keep the text they do not change (patch release)
+
+Tools that edit a schematic through the typed model used to write the whole file
+again: CRLF became LF, items were regrouped by kind, and attributes and
+`(xy …)` points were laid out differently. They now change only the text of the
+nodes that differ. An untouched file section keeps its bytes, and inserted text
+takes the file's line endings. No request or response changes.
+
+If an edit cannot be expressed on the existing text, such as one that reorders
+items, the whole file is still written from the model, with its line endings kept
+and a message on stderr.
+
 ## Unreleased: omitted rectangular symbol pin coordinates are distributed (patch release)
 
 `create_symbol` no longer places every coordinate-less rectangular-unit pin at

@@ -21,16 +21,12 @@ const KICAD9: &str = include_str!("fixtures/labels_kicad9.kicad_sch");
 
 const LABEL_KINDS: [&str; 3] = ["label", "global_label", "hierarchical_label"];
 
+/// Through the model alone: saving keeps the source text of untouched items,
+/// which would hide what the model drops.
 fn round_trip(src: &str) -> String {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let input = dir.path().join("in.kicad_sch");
-    let output = dir.path().join("out.kicad_sch");
-    std::fs::write(&input, src).expect("write fixture");
-    Schematic::load(&input)
+    Schematic::from_source("sheet.kicad_sch", src)
         .expect("load")
-        .save(&output)
-        .expect("save");
-    std::fs::read_to_string(&output).expect("read back")
+        .to_model_source()
 }
 
 /// The source text of the parenthesised block starting at byte `start`.

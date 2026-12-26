@@ -22,6 +22,7 @@
 use crate::SexpError;
 use fs4::FileExt;
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::ffi::{OsStr, OsString};
 use std::fs::OpenOptions;
 use std::io::{Read, Write};
@@ -76,9 +77,18 @@ impl SexpEdit {
 /// Edits are sorted in **reverse byte-offset order** automatically, so the
 /// caller does not need to pre-sort them. This ensures that applying one edit
 /// does not invalidate the offsets of subsequent edits.
+///
+/// Replacement text takes on `content`'s line endings, so callers can format
+/// with `\n` and still leave a CRLF file consistently CRLF.
 pub fn apply_edits(mut content: String, mut edits: Vec<SexpEdit>) -> String {
     // Sort by start offset descending
     edits.sort_by_key(|e| std::cmp::Reverse(e.start));
+
+    for edit in &mut edits {
+        if let Cow::Owned(text) = with_line_endings_of(&content, &edit.replacement) {
+            edit.replacement = text;
+        }
+    }
 
     for edit in edits {
         assert!(edit.start <= edit.end, "Edit start > end");
@@ -87,6 +97,23 @@ pub fn apply_edits(mut content: String, mut edits: Vec<SexpEdit>) -> String {
     }
 
     content
+}
+
+/// `text` with the line endings of `document`, judged by its first line.
+///
+/// KiCad writes CRLF on Windows, and version control can produce it anywhere.
+/// Text formatted with bare `\n` and inserted into such a file would leave it
+/// with mixed endings.
+#[must_use]
+pub fn with_line_endings_of<'a>(document: &str, text: &'a str) -> Cow<'a, str> {
+    let crlf = document
+        .find('\n')
+        .is_some_and(|newline| document[..newline].ends_with('\r'));
+    if crlf && text.contains('\n') {
+        Cow::Owned(text.replace("\r\n", "\n").replace('\n', "\r\n"))
+    } else {
+        Cow::Borrowed(text)
+    }
 }
 
 // ─── Atomic File Write ────────────────────────────────────────────────────────

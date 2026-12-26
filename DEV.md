@@ -131,7 +131,7 @@ Konnect/
 │   ├── konnect-schematic-editor/      # Typed schematic model (parse → mutate → write)
 │   │   └── src/
 │   │       ├── schematic/            # Schematic, symbol, wire, label, sheet, misc
-│   │       ├── sexp/                 # parser + writer (indent-preserving, see #210)
+│   │       ├── sexp/                 # parser + writer; splice.rs edits the loaded text in place
 │   │       ├── library.rs            # Library symbol lookup
 │   │       └── types.rs              # Shared value types (fmt_f64, …)
 │   │

@@ -16,7 +16,7 @@ use crate::tools::{
 };
 use konnect_schematic_editor as cse;
 use konnect_sexp::schematic::{format_hierarchical_sheet, HierarchicalSheetSpec};
-use konnect_sexp::writer::{write_atomic_if_unchanged, write_new_atomic};
+use konnect_sexp::writer::{with_line_endings_of, write_atomic_if_unchanged, write_new_atomic};
 use konnect_sexp::{
     commit_command, commit_file_transaction, parse_sexp, prepare_command, read_consistent,
     FileTransition, ItemAnchor, ItemId, SchematicCommand,
@@ -409,7 +409,9 @@ async fn handle_set_page(
                 .find("(uuid ")
                 .and_then(|p| content[p..].find(')').map(|q| p + q + 1))
                 .unwrap_or_else(|| content.find('\n').map(|p| p + 1).unwrap_or(0));
-            content.insert_str(anchor, &format!("\n  {node}"));
+            let inserted = format!("\n  {node}");
+            let inserted = with_line_endings_of(&content, &inserted);
+            content.insert_str(anchor, &inserted);
         }
     }
     write_atomic_if_unchanged(&sch_path, &expected, &content)?;
@@ -805,14 +807,18 @@ fn ensure_hierarchy_root_footer(source: &str) -> anyhow::Result<String> {
             .map(|(start, _)| line_start(&updated, start))
             .map(Ok)
             .unwrap_or_else(|| root_close_line(&updated))?;
-        updated.insert_str(
-            anchor,
+        let footer = with_line_endings_of(
+            source,
             "  (sheet_instances\n    (path \"/\"\n      (page \"1\")\n    )\n  )\n",
         );
+        updated.insert_str(anchor, &footer);
     }
     if direct_child(&updated, "embedded_fonts").is_none() {
         let anchor = root_close_line(&updated)?;
-        updated.insert_str(anchor, "  (embedded_fonts no)\n");
+        updated.insert_str(
+            anchor,
+            &with_line_endings_of(source, "  (embedded_fonts no)\n"),
+        );
     }
     Ok(updated)
 }
