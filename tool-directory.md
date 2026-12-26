@@ -13,7 +13,7 @@ Compatibility notes for removed or narrowed arguments are recorded in
 ## Overview
 
 - **21 toolsets** organized into 10 categories
-- **231 registered tools** + **7 always-visible meta-tools** = **238 total**
+- **233 registered tools** + **7 always-visible meta-tools** = **240 total**
 - **Discovery pattern**: the server pre-loads only the **starter kit** (`project`, `config`) so baseline `tools/list` costs ~2K tokens instead of ~23K. The LLM reads `list_toolboxes` → calls `load_toolset(name)` to expose additional tools on demand; `unload_toolset(name)` prunes them. `tools/list_changed` is notified on every mutation. If the LLM calls a tool whose toolset isn't loaded, the error names the owning toolset so recovery is a single `load_toolset` hop. `load_toolset` also accepts an array of names to load several toolsets with a single `tools/list` refresh.
 - **Observability**: every `tools/call` is recorded — ring buffer of the last 100 calls + per-tool counters + JSONL at `<konnect dir>/logs/calls.jsonl`. The LLM self-diagnoses via `get_recent_calls` and `server_stats`.
 
@@ -341,7 +341,7 @@ and Windows servers do not.
 
 ## Library
 
-### `library` · 19 tools
+### `library` · 21 tools
 **Purpose:** Search, register, and author symbol and footprint libraries — create symbols and footprints, edit pins, pads, graphics, metadata and 3D models.
 **Source:** [`crates/konnect-core/src/tools/library.rs`](crates/konnect-core/src/tools/library.rs)
 
@@ -353,6 +353,7 @@ and Windows servers do not.
 | `set_footprint_metadata` | Atomically replace a footprint description, tags, or supported attributes while preserving unrelated source. Empty tags or attributes remove their block. |
 | `set_footprint_models` | Atomically append, replace, or delete one or more top-level 3D model blocks with optional offset, scale, and rotation transforms. |
 | `register_footprint_library` | Register a local footprint library directory in the KiCAD global or project library table. Set `replace_existing` to update a stale URI in place while preserving entry metadata. |
+| `unregister_footprint_library` | Remove one entry, by nickname, from the global or project `fp-lib-table`, leaving every other entry as it was. Reports whether saved project files still refer to the nickname. |
 | `list_footprint_libraries` | List all registered footprint libraries (global and/or project). |
 | `create_symbol` | Create a new KiCAD schematic symbol and append it to a `.kicad_sym` library, with optional footprint, description, keywords, footprint filters and custom fields. |
 | `edit_symbol_pin` | Edit the name, number, electrical type, graphic style, position, angle, or length of one pin of an existing `.kicad_sym` symbol, found by symbol, pin number and, where needed, `unit` / `body_style`. Every byte outside that pin is preserved; a missing or ambiguous pin is refused. Run `update_symbols_from_library` to refresh placed copies. |
@@ -360,6 +361,7 @@ and Windows servers do not.
 | `set_symbol_properties` | Set the Footprint, Description, keywords, footprint filters or custom fields of an existing library symbol with a revision-checked write, reporting each field's previous and current value. Empty keywords or filters remove their property. |
 | `list_symbols_in_library` | List all symbol names defined in a `.kicad_sym` library file. |
 | `register_symbol_library` | Register a `.kicad_sym` library file in the KiCAD global or project symbol table. Reports `inserted`/`unchanged`/`updated`; set `replace_existing` to update a stale URI in place while preserving entry metadata. |
+| `unregister_symbol_library` | Remove one entry, by nickname, from the global or project `sym-lib-table`, leaving every other entry as it was. Reports whether saved project files still refer to the nickname. |
 | `list_symbol_libraries` | List all registered symbol libraries (global and/or project). |
 | `search_symbols` | Search for symbols across all registered libraries by name or keyword. |
 | `list_library_footprints` | List all footprints in a specific registered library (`.pretty` directory). |

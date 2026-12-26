@@ -429,6 +429,18 @@ register_footprint_library(nickname, library_path, scope?, project?, replace_exi
 - Project-local and same-repository sibling libraries are written as portable
   `${KIPRJMOD}` URIs; existing options, descriptions, and unrelated entries are preserved.
 
+### Remove a Library Entry
+
+```
+unregister_symbol_library(nickname, scope?, project?)
+unregister_footprint_library(nickname, scope?, project?)
+```
+
+- Removes one table entry; the library file or folder is not deleted.
+- The response says whether the nickname is still in use: `true` means saved
+  schematics or boards still refer to it (the files are listed), `null` means not
+  everything could be checked.
+
 ### Scope
 
 | Scope       | Location                        | Visible To           |

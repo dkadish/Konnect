@@ -108,7 +108,7 @@ pub static ALL_TOOLSETS: &[ToolsetMeta] = &[
         name: "library",
         description: "Search, register, and author symbol and footprint libraries — create symbols and footprints, edit pins, pads, graphics, metadata and 3D models",
         category: "library",
-        tool_count: 19,
+        tool_count: 21,
     },
     ToolsetMeta {
         name: "integration",
