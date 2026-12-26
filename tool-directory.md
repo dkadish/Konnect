@@ -341,8 +341,8 @@ and Windows servers do not.
 
 ## Library
 
-### `library` · 17 tools
-**Purpose:** Search, register, and author symbol and footprint libraries — create symbols and footprints, edit pads, graphics, metadata and 3D models.
+### `library` · 18 tools
+**Purpose:** Search, register, and author symbol and footprint libraries — create symbols and footprints, edit pins, pads, graphics, metadata and 3D models.
 **Source:** [`crates/konnect-core/src/tools/library.rs`](crates/konnect-core/src/tools/library.rs)
 
 | Tool | Description |
@@ -355,6 +355,7 @@ and Windows servers do not.
 | `register_footprint_library` | Register a local footprint library directory in the KiCAD global or project library table. Set `replace_existing` to update a stale URI in place while preserving entry metadata. |
 | `list_footprint_libraries` | List all registered footprint libraries (global and/or project). |
 | `create_symbol` | Create a new KiCAD schematic symbol and append it to a `.kicad_sym` library. |
+| `edit_symbol_pin` | Edit the name, number, electrical type, graphic style, position, angle, or length of one pin of an existing `.kicad_sym` symbol, found by symbol, pin number and, where needed, `unit` / `body_style`. Every byte outside that pin is preserved; a missing or ambiguous pin is refused. Run `update_symbols_from_library` to refresh placed copies. |
 | `delete_symbol` | Delete a symbol definition from a `.kicad_sym` library. |
 | `list_symbols_in_library` | List all symbol names defined in a `.kicad_sym` library file. |
 | `register_symbol_library` | Register a `.kicad_sym` library file in the KiCAD global or project symbol table. Reports `inserted`/`unchanged`/`updated`; set `replace_existing` to update a stale URI in place while preserving entry metadata. |
