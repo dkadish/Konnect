@@ -49,6 +49,7 @@ pub mod schematic_builder;
 mod schematic_placement_tests;
 pub(crate) mod sheet_files;
 pub mod svg_import;
+mod symbol_fields;
 pub mod templates;
 pub mod verification;
 
