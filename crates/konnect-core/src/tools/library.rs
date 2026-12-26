@@ -6439,10 +6439,7 @@ async fn handle_get_symbol_info(
     // Properties are direct children of the top-level symbol.
     let mut properties = serde_json::Map::new();
     for prop in sym_node.find_all("property") {
-        if let (Some(key), Some(val)) = (
-            prop.get(1).and_then(|n| n.as_str()),
-            prop.get(2).and_then(|n| n.as_str()),
-        ) {
+        if let Some((key, val)) = prop.property_entry() {
             properties.insert(key.to_string(), json!(val));
         }
     }
@@ -10066,6 +10063,7 @@ mod tests {
             "\t(symbol \"T1\"\r\n",
             "\t\t(property \"Reference\" \"Q\" (at 0 5.08 0))\r\n",
             "\t\t(property \"Value\" \"T1\" (at 0 -5.08 0))\r\n",
+            "\t\t(property private \"Note\" \"inside\" (at 0 0 0))\r\n",
             "\t\t(symbol \"T1_1_1\"\r\n",
             "\t\t\t(pin input line (at -5.08 2.54 0) (length 2.54) (name \"G\") (number \"1\"))\r\n",
             "\t\t\t(pin output line (at 5.08 0 180) (length 2.54) (name \"S\") (number \"3\"))\r\n",
@@ -10101,6 +10099,7 @@ mod tests {
         assert_eq!(g_pin["name"], "G", "{g_pin}");
         assert_eq!(out["properties"]["Reference"], "Q", "{out}");
         assert_eq!(out["properties"]["Value"], "T1", "{out}");
+        assert_eq!(out["properties"]["Note"], "inside", "{out}");
     }
 
     const EXTENDS_DERIVED_LIB: &str = "\

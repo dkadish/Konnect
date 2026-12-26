@@ -397,9 +397,8 @@ fn field_value_ranges(content: &str, reference: &str, field: &str) -> Vec<(usize
         .filter_map(|(sym_start, sym_end)| {
             let sym_block = &content[sym_start..sym_end];
 
-            let field_search = format!(r#"(property "{field}" ""#);
-            let field_rel = sym_block.find(&field_search)?;
-            let val_start = sym_start + field_rel + field_search.len();
+            let (_, val_start) = konnect_sexp::writer::find_property_value(sym_block, field)?;
+            let val_start = sym_start + val_start;
             // find the closing quote of the current value
             let val_end = val_start + content[val_start..].find('"')?;
             Some((val_start, val_end))

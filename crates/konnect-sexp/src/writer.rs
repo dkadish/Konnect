@@ -605,6 +605,17 @@ impl Drop for ScratchGuard {
     }
 }
 
+/// Find the field `escaped_name` in the text of a symbol block, private or not.
+/// Returns the offsets of its `(property` and of the first byte inside the
+/// value's quotes. The name is matched as written in the file, so it has to be
+/// escaped already.
+pub fn find_property_value(block: &str, escaped_name: &str) -> Option<(usize, usize)> {
+    ["", "private "].iter().find_map(|mark| {
+        let search = format!("(property {mark}\"{escaped_name}\" \"");
+        block.find(&search).map(|at| (at, at + search.len()))
+    })
+}
+
 // ─── Balanced-Paren Block Finder ─────────────────────────────────────────────
 
 /// Find the byte range of the balanced-paren S-expression block starting at

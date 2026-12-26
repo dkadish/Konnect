@@ -29,7 +29,8 @@ use konnect_sexp::{
         pin_outward_direction, read_schematic,
     },
     writer::{
-        apply_edits, find_direct_child_blocks, read_consistent, write_atomic_if_unchanged, SexpEdit,
+        apply_edits, find_direct_child_blocks, find_property_value, read_consistent,
+        write_atomic_if_unchanged, SexpEdit,
     },
     ItemAnchor, ItemId, SchematicCommand, SexpError,
 };
@@ -1116,13 +1117,9 @@ fn component_target_from_source(
             .map_err(|error| ComponentDeleteTargetError::from_sexp(path, error))?;
         let mut fields = BTreeMap::new();
         for property in node.find_all("property") {
-            let Some(name) = property.get(1).and_then(|value| value.as_str()) else {
+            let Some((name, value)) = property.property_entry() else {
                 continue;
             };
-            let value = property
-                .get(2)
-                .and_then(|value| value.as_str())
-                .unwrap_or_default();
             if fields.insert(name.to_owned(), value.to_owned()).is_some() {
                 return Err(ComponentDeleteTargetError::Ambiguous {
                     target: format!("component {reference} unit {} field {name}", instance.unit),
@@ -2364,7 +2361,6 @@ pub(crate) fn set_property_value(
     }
 
     let escaped_field = escape_property_text(field);
-    let field_search = format!(r#"(property "{escaped_field}" ""#);
     let escaped_value = escape_property_text(new_value);
     let mut edits = Vec::new();
     let mut updated = 0;
@@ -2372,8 +2368,8 @@ pub(crate) fn set_property_value(
 
     for (start, end) in blocks {
         let block = &content[start..end];
-        if let Some(relative) = block.find(&field_search) {
-            let value_start = start + relative + field_search.len();
+        if let Some((_, value_start)) = find_property_value(block, &escaped_field) {
+            let value_start = start + value_start;
             let value_end = closing_quote(content, value_start)
                 .ok_or_else(|| format!("'{field}' property on '{reference}' is malformed"))?;
             edits.push(SexpEdit::replace(
@@ -2492,7 +2488,6 @@ fn set_property_placement(
         )));
     }
     let escaped_field = escape_property_text(field);
-    let field_search = format!(r#"(property "{escaped_field}" ""#);
     let mut edits = Vec::new();
     let mut touched = 0usize;
 
@@ -2512,7 +2507,7 @@ fn set_property_placement(
                 continue;
             }
         }
-        let Some(relative) = block.find(&field_search) else {
+        let Some((relative, value_start)) = find_property_value(block, &escaped_field) else {
             return Err(PlacementRefusal::TargetMissing(format!(
                 "'{reference}' has no '{field}' property on one of its placed units"
             )));
@@ -2530,7 +2525,7 @@ fn set_property_placement(
         // "(hide " — searching the whole property block rewrites the value
         // instead of the placement, and the result is still valid
         // S-expression, so nothing downstream notices.
-        let value_start = start + relative + field_search.len();
+        let value_start = start + value_start;
         let value_end = closing_quote(content, value_start).ok_or_else(|| {
             PlacementRefusal::MalformedFile(format!(
                 "'{field}' property on '{reference}' is malformed"

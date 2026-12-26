@@ -158,6 +158,14 @@ symbol. Brackets in text could also put the definition in the wrong place, and a
 second replacement with the same symbol could embed it twice. The definition is
 now saved once in each of these cases. If a file has no place for it, the tool
 returns an error and writes nothing.
+## Unreleased: private fields are read by their own name (patch release)
+
+KiCad writes a field marked private as `(property private "Name" "Value" …)`.
+Konnect read such a field as one called `private` whose value was its name, lost
+the real value when it rewrote the symbol, and refused every edit of a component
+with two of them. The field is now reported and edited under its own name, and
+keeps its private mark. Setting it with `fields` or `add_component_annotation`
+updates it instead of adding a second field with the same name.
 
 ## Unreleased: omitted rectangular symbol pin coordinates are distributed (patch release)
 
