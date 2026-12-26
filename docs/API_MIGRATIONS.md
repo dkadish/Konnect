@@ -2245,8 +2245,9 @@ reported as an undecoupled rail.
   `pass_count` leaves out pins with an error or a warning, so it can be lower
   than before.
 
-Buses are not followed. When nothing was found on a net that goes to another
-sheet through a bus, the finding is lowered to `info` and says so. When a sheet
+Buses are followed by the names of their members. When nothing was found on a net
+that goes through a bus to a sheet that was not read, the finding is lowered to
+`info` and says so. When a sheet
 could not be read, errors of that kind become warnings and warnings become
 `info`; `diagnostics` still names the sheet.
 
@@ -2275,8 +2276,15 @@ Every response adds `schematic_scope`, `status`, `coverage` and `diagnostics`.
 - `find_single_pin_nets` in hierarchy scope counts pins over the joined net and
   lists each net once, with `sheet_instance_paths`.
 
-**`find_single_pin_nets` reports fewer nets in both scopes.** A net that a bus
-entry joins to a bus is not in `nets` or `single_pin_net_count`. When fewer than
-two pins were found it is in the new `bus_connected_nets`, since the pins behind
-the bus are not traced. A label that names a bus, such as `D[0..7]`, is no longer
-reported as a net without pins.
+**`find_single_pin_nets` reports fewer nets in both scopes.** Buses are
+followed by the names of their members, with or without a drawn bus entry, as
+KiCad does: `D[0..7]`, `I2C1{SDA SCL}` and the project's bus aliases. A net that
+goes through a bus to a sheet that was not checked is not in `nets` or
+`single_pin_net_count`; when fewer than two pins were found it is in the new
+`bus_connected_nets`. A label that names a bus is no longer reported as a net
+without pins.
+
+**`find_orphan_items` no longer reports stacked labels.** A label at the same
+point as another label is connected to it, and is only `floating_label` when their
+net reaches no pin. A label that names a bus is not floating either: it joins its
+members by name.

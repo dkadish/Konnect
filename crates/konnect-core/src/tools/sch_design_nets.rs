@@ -6,18 +6,24 @@
 //! [`DesignNets`] joins the per-sheet graphs the way KiCad does:
 //!
 //! - a global label, or a global power symbol, joins its name on every sheet;
-//! - a sheet pin joins the hierarchical label of that name inside its sheet.
+//! - a sheet pin joins the hierarchical label of that name inside its sheet;
+//! - a bus joins its members by name, drawn or not. A sheet with the label
+//!   `D[0..3]` puts its net `D0` on that bus, and the sheet pin `D[0..3]` takes it
+//!   to the parent.
 //!
 //! Local labels and `(power local)` symbols stay on their own sheet instance.
 //!
-//! Buses are not followed. A net that enters a bus whose sheet passes it on is
-//! marked by [`DesignNets::continues_through_bus`], so a caller that found
-//! nothing on it can say that it did not look everywhere.
+//! A member of a bus that goes to a sheet this design does not hold is marked by
+//! [`DesignNets::continues_through_bus`], so a caller that found nothing on it can
+//! say that it did not look everywhere.
 //!
 //! One sheet is a design of one, so file-scoped callers use the same type.
 
 use crate::tools::placed_pins_by_reference;
-use crate::tools::sch_connectivity::{bus_entry_wire_points, net_graph_for, NetRoot};
+use crate::tools::sch_bus_names::{
+    bus_members, project_aliases, sheet_aliases, BusAliases, BusMember,
+};
+use crate::tools::sch_connectivity::{net_graph_for, NetRoot};
 use konnect_sexp::{
     geometry::point_on_segment,
     schematic::{
@@ -67,6 +73,14 @@ pub(crate) struct DesignSheet {
     pub(crate) bus_labels: Vec<Label>,
 }
 
+impl DesignSheet {
+    pub(crate) fn names_a_bus(&self, label: &Label) -> bool {
+        self.bus_labels
+            .iter()
+            .any(|bus| bus.net == label.net && (bus.x, bus.y) == (label.x, label.y))
+    }
+}
+
 /// A pin of a sheet symbol, seen from the sheet that holds the symbol.
 pub(crate) struct DesignSheetPin {
     pub(crate) at: (f64, f64),
@@ -85,7 +99,6 @@ pub(crate) struct DesignNets {
     names: HashMap<NetId, String>,
     aliases: HashMap<NetId, BTreeSet<String>>,
     through_bus: HashSet<NetId>,
-    bus_entries: HashSet<NetId>,
     design_wide_names: HashMap<NetId, BTreeSet<String>>,
 }
 
@@ -93,6 +106,9 @@ pub(crate) struct DesignNets {
 #[derive(Default)]
 struct Links {
     index: HashMap<(usize, NetRoot), usize>,
+    /// Bus members by sheet and name. A bus can pass a member through a sheet
+    /// where no label names it, so it needs a node of its own.
+    members: HashMap<(usize, String), usize>,
     parent: Vec<usize>,
 }
 
@@ -102,6 +118,30 @@ impl Links {
         let node = *self.index.entry((sheet, root)).or_insert(next);
         if node == next {
             self.parent.push(next);
+        }
+        node
+    }
+
+    /// A net that nothing on its sheet names.
+    fn unnamed(&mut self) -> usize {
+        let node = self.parent.len();
+        self.parent.push(node);
+        node
+    }
+
+    fn has_member(&self, sheet: usize, name: &str) -> bool {
+        self.members.contains_key(&(sheet, name.to_string()))
+    }
+
+    /// The net called `name` on one sheet, which `labels` are the labels of.
+    fn member(&mut self, sheet: usize, name: &str, labels: &[(Label, usize, bool)]) -> usize {
+        if let Some(node) = self.members.get(&(sheet, name.to_string())) {
+            return *node;
+        }
+        let node = self.unnamed();
+        self.members.insert((sheet, name.to_string()), node);
+        for (_, held, _) in labels.iter().filter(|(label, ..)| label.net == name) {
+            self.union(node, *held);
         }
         node
     }
@@ -132,10 +172,47 @@ struct UnjoinedSheet {
     labels: Vec<(Label, usize, bool)>,
     sheet_pins: Vec<UnjoinedSheetPin>,
     bus_labels: Vec<Label>,
-    /// Nodes that a bus entry connects to a bus.
-    bus_nodes: Vec<usize>,
-    /// Whether any bus of this sheet goes on to another sheet.
-    bus_leaves_sheet: bool,
+    buses: Vec<SheetBus>,
+}
+
+/// One bus of a sheet: what is joined by bus lines, by sharing a point or by
+/// sharing a name.
+#[derive(Default)]
+struct SheetBus {
+    labels: Vec<(LabelKind, String)>,
+    /// Bus-named sheet pins: the instance path each leads into, and its name.
+    pins: Vec<(String, String)>,
+}
+
+impl SheetBus {
+    /// The names whose members are nets of this sheet, KiCad's choice of name
+    /// first. Every label counts, but a sheet pin only names a bus that has no
+    /// label, and then only one pin does.
+    fn names(&self) -> Vec<&str> {
+        let mut labels: Vec<(u8, &str)> = self
+            .labels
+            .iter()
+            .map(|(kind, name)| (label_rank(*kind), name.as_str()))
+            .collect();
+        labels.sort();
+        labels.dedup();
+        if labels.is_empty() {
+            return self
+                .pins
+                .iter()
+                .map(|(_, name)| name.as_str())
+                .min()
+                .into_iter()
+                .collect();
+        }
+        labels.into_iter().map(|(_, name)| name).collect()
+    }
+
+    fn has_hierarchical_label(&self, name: &str) -> bool {
+        self.labels
+            .iter()
+            .any(|(kind, held)| *kind == LabelKind::HierarchicalLabel && held == name)
+    }
 }
 
 struct UnjoinedSheetPin {
@@ -150,25 +227,39 @@ impl DesignNets {
     /// `every_sheet_found` is false when the hierarchy names a sheet that
     /// `instances` does not hold, such as one whose file is missing.
     pub(crate) fn load(instances: &[SchematicSheetInstance], every_sheet_found: bool) -> Self {
-        let mut links = Links::default();
-        let mut unjoined = Vec::new();
+        let mut trees = Vec::new();
         let mut unread = Vec::new();
+        let mut aliases = instances
+            .first()
+            .map(|root| project_aliases(&root.path))
+            .unwrap_or_default();
         for instance in instances {
             match read_schematic(&instance.path) {
                 Ok((_, tree)) => {
-                    let ordinal = unjoined.len();
-                    unjoined.push(read_sheet(ordinal, instance, &tree, &mut links));
+                    aliases.extend(sheet_aliases(&tree));
+                    trees.push((instance, tree));
                 }
                 Err(error) => unread.push((instance.clone(), error.into())),
             }
         }
+        let mut links = Links::default();
+        let unjoined: Vec<UnjoinedSheet> = trees
+            .iter()
+            .enumerate()
+            .map(|(ordinal, (instance, tree))| {
+                read_sheet(ordinal, instance, tree, &aliases, &mut links)
+            })
+            .collect();
         join_sheets(&unjoined, &mut links);
+        let through_bus = join_buses(&unjoined, &aliases, &mut links);
 
         // KiCad's precedence, then the sheet nearest the root, then the name.
         let mut best: HashMap<NetId, (u8, usize, String)> = HashMap::new();
         let mut aliases: HashMap<NetId, BTreeSet<String>> = HashMap::new();
-        let mut through_bus = HashSet::new();
-        let mut bus_entries = HashSet::new();
+        let through_bus = through_bus
+            .into_iter()
+            .map(|node| NetId(links.find(node)))
+            .collect();
         let mut design_wide_names: HashMap<NetId, BTreeSet<String>> = HashMap::new();
         let read: HashSet<String> = unjoined
             .iter()
@@ -192,22 +283,9 @@ impl DesignNets {
                 .collect();
             for (label, net) in &labels {
                 aliases.entry(*net).or_default().insert(label.net.clone());
-                let rank = match label.kind {
-                    LabelKind::GlobalLabel => 0,
-                    LabelKind::PowerSymbol => 1,
-                    LabelKind::NetLabel => 2,
-                    LabelKind::HierarchicalLabel => 3,
-                };
-                let candidate = (rank, depth, label.net.clone());
+                let candidate = (label_rank(label.kind), depth, label.net.clone());
                 if best.get(net).is_none_or(|held| candidate < *held) {
                     best.insert(*net, candidate);
-                }
-            }
-            for node in sheet.bus_nodes {
-                let net = NetId(links.find(node));
-                bus_entries.insert(net);
-                if sheet.bus_leaves_sheet {
-                    through_bus.insert(net);
                 }
             }
             sheets.push(DesignSheet {
@@ -251,7 +329,6 @@ impl DesignNets {
                 .collect(),
             aliases,
             through_bus,
-            bus_entries,
             design_wide_names,
         }
     }
@@ -288,15 +365,10 @@ impl DesignNets {
             .map(String::as_str)
     }
 
-    /// Whether the net enters a bus that its sheet passes on to another sheet,
-    /// where this type does not follow it.
+    /// Whether the net is a member of a bus that goes to a sheet this design does
+    /// not hold.
     pub(crate) fn continues_through_bus(&self, net: NetId) -> bool {
         self.through_bus.contains(&net)
-    }
-
-    /// Whether a bus entry connects the net to a bus on any sheet.
-    pub(crate) fn enters_a_bus(&self, net: NetId) -> bool {
-        self.bus_entries.contains(&net)
     }
 
     /// The names that global labels and global power symbols give each net that
@@ -313,6 +385,7 @@ fn read_sheet(
     ordinal: usize,
     instance: &SchematicSheetInstance,
     tree: &SexpNode,
+    aliases: &BusAliases,
     links: &mut Links,
 ) -> UnjoinedSheet {
     let wires = extract_wires(tree);
@@ -327,26 +400,50 @@ fn read_sheet(
             .any(|bus: &Wire| point_on_segment(x, y, bus.x1, bus.y1, bus.x2, bus.y2, 0.01))
     };
     let named_sheet_pins = sheet_pins(tree);
-    let bus_leaves_sheet = labels.iter().any(|label| {
-        matches!(
-            label.kind,
-            LabelKind::GlobalLabel | LabelKind::HierarchicalLabel
-        ) && on_bus(label.x, label.y)
-    }) || named_sheet_pins.iter().any(|(_, _, (x, y))| on_bus(*x, *y));
-    let bus_nodes = bus_entry_wire_points(tree, &buses)
-        .into_iter()
-        .map(|(x, y)| node(x, y))
-        .collect();
     let on_wire = |x: f64, y: f64| {
         wires
             .iter()
             .any(|wire| point_on_segment(x, y, wire.x1, wire.y1, wire.x2, wire.y2, 0.01))
     };
-    let bus_labels = labels
+    let is_bus = |name: &str| bus_members(name, aliases).is_some();
+    let bus_labels: Vec<Label> = labels
         .iter()
-        .filter(|label| on_bus(label.x, label.y) && !on_wire(label.x, label.y))
+        .filter(|label| {
+            is_bus(&label.net) || (on_bus(label.x, label.y) && !on_wire(label.x, label.y))
+        })
         .cloned()
         .collect();
+    let bus_names: Vec<Label> = bus_labels
+        .iter()
+        .filter(|label| label.kind != LabelKind::PowerSymbol && is_bus(&label.net))
+        .cloned()
+        .collect();
+    // The same graph as for wires: bus lines join at their ends and at junction
+    // dots, and two labels of one name are one bus.
+    let mut bus_graph = net_graph_for(tree, &buses, &bus_names);
+    let mut buses: Vec<(NetRoot, SheetBus)> = Vec::new();
+    let mut bus_at = |x: f64, y: f64, add: &mut dyn FnMut(&mut SheetBus)| {
+        let root = bus_graph.root_at(x, y);
+        let at = buses
+            .iter()
+            .position(|(held, _)| *held == root)
+            .unwrap_or_else(|| {
+                buses.push((root, SheetBus::default()));
+                buses.len() - 1
+            });
+        add(&mut buses[at].1);
+    };
+    for label in &bus_names {
+        bus_at(label.x, label.y, &mut |bus| {
+            bus.labels.push((label.kind, label.net.clone()))
+        });
+    }
+    for (sheet, name, (x, y)) in named_sheet_pins.iter().filter(|(_, name, _)| is_bus(name)) {
+        bus_at(*x, *y, &mut |bus| {
+            bus.pins
+                .push((format!("{}{sheet}/", instance.instance_path), name.clone()))
+        });
+    }
 
     let local_power = local_power_symbols(tree);
     UnjoinedSheet {
@@ -387,8 +484,7 @@ fn read_sheet(
             })
             .collect(),
         bus_labels,
-        bus_nodes,
-        bus_leaves_sheet,
+        buses: buses.into_iter().map(|(_, bus)| bus).collect(),
     }
 }
 
@@ -416,6 +512,124 @@ fn join_sheets(sheets: &[UnjoinedSheet], links: &mut Links) {
                 }
             }
         }
+    }
+}
+
+/// Join the members of every bus, on each sheet and across sheet pins, and
+/// return the nodes of the members that go on to a sheet nobody read.
+fn join_buses(sheets: &[UnjoinedSheet], aliases: &BusAliases, links: &mut Links) -> Vec<usize> {
+    let ordinals: HashMap<&str, usize> = sheets
+        .iter()
+        .enumerate()
+        .map(|(ordinal, sheet)| (sheet.instance.instance_path.as_str(), ordinal))
+        .collect();
+    let mut design_wide: HashMap<String, usize> = HashMap::new();
+    for (label, node, local) in sheets.iter().flat_map(|sheet| &sheet.labels) {
+        if is_design_wide(label, *local) {
+            design_wide.entry(label.net.clone()).or_insert(*node);
+        }
+    }
+
+    // On each sheet: the members of a bus's first name, with every other name
+    // joined onto them. Labelled buses go first, because a sheet pin's members
+    // join what the labels name but never those of another pin: two pins called
+    // `D[0..1]` with nothing drawn between them are two buses.
+    let mut members: Vec<Vec<Vec<(BusMember, usize)>>> = Vec::new();
+    for (ordinal, sheet) in sheets.iter().enumerate() {
+        let mut of_sheet = vec![Vec::new(); sheet.buses.len()];
+        let (labelled, unlabelled): (Vec<usize>, Vec<usize>) =
+            (0..sheet.buses.len()).partition(|bus| !sheet.buses[*bus].labels.is_empty());
+        for index in labelled {
+            let bus = &sheet.buses[index];
+            let of_bus: &mut Vec<(BusMember, usize)> = &mut of_sheet[index];
+            for (position, name) in bus.names().into_iter().enumerate() {
+                let is_global = bus
+                    .labels
+                    .iter()
+                    .any(|(kind, held)| *kind == LabelKind::GlobalLabel && held == name);
+                for member in bus_members(name, aliases).unwrap_or_default() {
+                    let node = links.member(ordinal, &member.name, &sheet.labels);
+                    if is_global {
+                        let anchor = *design_wide.entry(member.name.clone()).or_insert(node);
+                        links.union(anchor, node);
+                    }
+                    if position == 0 {
+                        of_bus.push((member, node));
+                    } else if let Some((_, first)) = member.counterpart(of_bus) {
+                        links.union(*first, node);
+                    }
+                }
+            }
+        }
+        for index in unlabelled {
+            for name in sheet.buses[index].names() {
+                for member in bus_members(name, aliases).unwrap_or_default() {
+                    let named = links.has_member(ordinal, &member.name)
+                        || sheet
+                            .labels
+                            .iter()
+                            .any(|(label, ..)| label.net == member.name);
+                    let node = if named {
+                        links.member(ordinal, &member.name, &sheet.labels)
+                    } else {
+                        links.unnamed()
+                    };
+                    of_sheet[index].push((member, node));
+                }
+            }
+        }
+        members.push(of_sheet);
+    }
+
+    let mut unfollowed = Vec::new();
+    for (ordinal, sheet) in sheets.iter().enumerate() {
+        let parent_is_read = parent_path(&sheet.instance.instance_path)
+            .is_some_and(|parent| ordinals.contains_key(parent));
+        for (bus, of_bus) in sheet.buses.iter().zip(&members[ordinal]) {
+            let mut leaves = !parent_is_read
+                && bus
+                    .labels
+                    .iter()
+                    .any(|(kind, _)| *kind == LabelKind::HierarchicalLabel);
+            for (child, name) in &bus.pins {
+                let Some(&child) = ordinals.get(child.as_str()) else {
+                    leaves = true;
+                    continue;
+                };
+                for (_, inside) in sheets[child]
+                    .buses
+                    .iter()
+                    .zip(&members[child])
+                    .filter(|(inside, _)| inside.has_hierarchical_label(name))
+                {
+                    for (member, node) in inside {
+                        if let Some((_, outside)) = member.counterpart(of_bus) {
+                            links.union(*outside, *node);
+                        }
+                    }
+                }
+            }
+            if leaves {
+                unfollowed.extend(of_bus.iter().map(|(_, node)| *node));
+            }
+        }
+    }
+    unfollowed
+}
+
+/// `/a/` for `/a/b/`, and `None` for the root.
+fn parent_path(instance_path: &str) -> Option<&str> {
+    let inner = instance_path.strip_suffix('/')?;
+    Some(&inner[..=inner.rfind('/')?])
+}
+
+/// KiCad's precedence for the name of a net, best first.
+fn label_rank(kind: LabelKind) -> u8 {
+    match kind {
+        LabelKind::GlobalLabel => 0,
+        LabelKind::PowerSymbol => 1,
+        LabelKind::NetLabel => 2,
+        LabelKind::HierarchicalLabel => 3,
     }
 }
 
@@ -573,19 +787,8 @@ mod tests {
         assert_eq!(pins_with(&design, 0, "R4", "2"), ["0:R4.2", "4:U3.6"]);
         // A local label on a sheet used twice is two nets.
         assert_eq!(pins_with(&design, 2, "U1", "1"), ["2:R6.2", "2:U1.1"]);
-        // A bus is not followed, and says so on both sides of the boundary.
-        let net = |sheet: usize, reference: &str, number: &str| {
-            design.sheets[sheet]
-                .units
-                .iter()
-                .find(|unit| unit.instance.reference == reference)
-                .and_then(|unit| unit.pins.iter().find(|held| held.pin.number == number))
-                .unwrap()
-                .net
-        };
-        assert!(design.continues_through_bus(net(0, "R1", "2")));
-        assert!(design.continues_through_bus(net(4, "U3", "3")));
-        assert!(!design.continues_through_bus(net(0, "R4", "2")));
+        // A member of the bus `D[0..1]`, tapped on both sides of a sheet pin.
+        assert_eq!(pins_with(&design, 0, "R1", "2"), ["0:R1.2", "4:U3.3"]);
     }
 
     /// KiCad 10.0.8 gives each use of the sheet its own `+3V3` once the symbol
@@ -601,5 +804,63 @@ mod tests {
             )
         });
         assert_eq!(pins_with(&design, 2, "R6", "1"), ["2:R6.1"]);
+    }
+
+    /// Every net of the bus fixture against KiCad 10.0.8's netlist, which its
+    /// README records. Pin references are unique there.
+    #[test]
+    fn buses_join_by_name_as_kicads_netlist_joins_them() {
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/bus_by_name");
+        let root = source.join("bus_by_name.kicad_sch");
+        let (_, tree) = read_schematic(&root).unwrap();
+        let mut instances = vec![SchematicSheetInstance {
+            path: root,
+            instance_path: "/".into(),
+        }];
+        for sheet in tree.find_all("sheet") {
+            let text = |node: &SexpNode, at| node.get(at).unwrap().as_str().unwrap().to_string();
+            let file = sheet
+                .find_all("property")
+                .into_iter()
+                .find(|property| text(property, 1) == "Sheetfile")
+                .map(|property| text(property, 2))
+                .unwrap();
+            instances.push(SchematicSheetInstance {
+                path: source.join(file),
+                instance_path: format!("/{}/", text(sheet.find("uuid").unwrap(), 1)),
+            });
+        }
+        let design = DesignNets::load(&instances, true);
+
+        let mut nets: HashMap<NetId, Vec<&str>> = HashMap::new();
+        for unit in design.sheets.iter().flat_map(|sheet| &sheet.units) {
+            nets.entry(unit.pins[0].net)
+                .or_default()
+                .push(&unit.instance.reference);
+        }
+        let mut nets: Vec<String> = nets
+            .into_values()
+            .map(|mut pins| {
+                pins.sort();
+                pins.join(" ")
+            })
+            .collect();
+        nets.sort();
+        assert_eq!(
+            nets,
+            [
+                "J11 J21",
+                "J110 J29",
+                "J12 J22",
+                "J13 J23 J31",
+                "J14 J24",
+                "J15",
+                "J16 J25",
+                "J17 J26",
+                "J18 J27",
+                "J19 J28",
+                "J210"
+            ]
+        );
     }
 }

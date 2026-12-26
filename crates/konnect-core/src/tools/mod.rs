@@ -39,6 +39,7 @@ pub mod sch_analysis;
 pub(crate) mod sch_annotate;
 pub mod sch_batch;
 pub mod sch_bus;
+pub(crate) mod sch_bus_names;
 pub mod sch_components;
 pub(crate) mod sch_connectivity;
 pub(crate) mod sch_design_nets;

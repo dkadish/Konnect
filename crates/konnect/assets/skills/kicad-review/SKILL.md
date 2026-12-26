@@ -113,8 +113,9 @@ A one-pin net is a heuristic review candidate:
 - Orphan net labels (typo in name, so it does not match)
 - Leftover stubs from deleted components
 
-Nets that go through a bus are listed separately. They are not findings, but the
-pins behind the bus were not traced.
+Buses are followed by the names of their members. Nets that go through a bus to a
+sheet that was not checked are listed separately: they are not findings, but the
+pins on that sheet were not counted.
 
 ---
 

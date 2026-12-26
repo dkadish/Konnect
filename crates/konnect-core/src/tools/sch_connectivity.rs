@@ -523,12 +523,6 @@ fn wire_side_entry_points(tree: &SexpNode, on_bus: &WireIndex) -> Vec<(f64, f64)
         .collect()
 }
 
-/// [`wire_side_entry_points`] for a caller without a [`ConnectivityIndex`], at
-/// [`COINCIDENT_TOLERANCE`].
-pub(crate) fn bus_entry_wire_points(tree: &SexpNode, buses: &[Wire]) -> Vec<(f64, f64)> {
-    wire_side_entry_points(tree, &WireIndex::build(buses, COINCIDENT_TOLERANCE))
-}
-
 // ─── The index ────────────────────────────────────────────────────────────────
 
 /// A pin on the sheet, with the reference designator that owns it. Unit-aware
@@ -558,7 +552,6 @@ pub(crate) struct PointDetail<'i> {
 /// Every item that can terminate a point on one sheet, under one tolerance.
 pub(crate) struct ConnectivityIndex<'a> {
     wires: &'a [Wire],
-    labels: &'a [Label],
     on_wire: WireIndex<'a>,
     on_bus: WireIndex<'a>,
     bus_entry_wire_points: PointIndex,
@@ -601,7 +594,6 @@ impl<'a> ConnectivityIndex<'a> {
 
         ConnectivityIndex {
             wires,
-            labels,
             on_wire: WireIndex::build(wires, tolerance),
             on_bus,
             bus_entry_wire_points: PointIndex::build(bus_entry_wire_points, tolerance),
@@ -637,10 +629,6 @@ impl<'a> ConnectivityIndex<'a> {
 
     pub(crate) fn placed_pins(&self) -> &[PlacedPin] {
         &self.placed_pins
-    }
-
-    pub(crate) fn labels(&self) -> &[Label] {
-        self.labels
     }
 
     /// How many wire endpoints lie at `(x, y)`. A point that is itself a wire
@@ -685,6 +673,12 @@ impl<'a> ConnectivityIndex<'a> {
             .iter()
             .filter(|w| point_on_segment(x, y, w.x1, w.y1, w.x2, w.y2, self.on_wire.tolerance()))
             .count()
+    }
+
+    /// How many labels lie at `(x, y)`, power symbols left out. A point that is
+    /// itself a label counts itself, so two or more means labels are stacked.
+    pub(crate) fn labels_at(&self, x: f64, y: f64) -> usize {
+        self.label_points.count_at(x, y)
     }
 
     pub(crate) fn has_label(&self, x: f64, y: f64) -> bool {

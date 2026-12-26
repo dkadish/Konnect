@@ -143,7 +143,8 @@ pub fn tools() -> Vec<ToolDef> {
         tool!(
             "find_orphan_items",
             "Find dangling wire ends, floating labels, and unconnected pin endpoints. \
-             Pins, sheet pins, junctions, and no-connect flags all count as connections. \
+             Pins, sheet pins, junctions, and no-connect flags all count as connections, and \
+             so does another label at the same point when their net reaches a pin. \
              Checks one file by default and lists the child sheets it did not check; set \
              schematic_scope to 'hierarchy' to check every reachable sheet.",
             json!({ "type": "object",
@@ -168,7 +169,7 @@ pub fn tools() -> Vec<ToolDef> {
              through a wire path they share or through a name that joins their segments. \
              Checks one file by default and lists the child sheets it did not check; set \
              schematic_scope to 'hierarchy' to check every reachable sheet, and global names \
-             joined through sheet pins. Does not follow buses between sheets.",
+             joined through sheet pins and buses.",
             json!({ "type": "object",
                 "properties": {
                     "schematic": { "type": "string" },
@@ -191,8 +192,9 @@ pub fn tools() -> Vec<ToolDef> {
              named the net. Checks one file by default, lists the child sheets it did not \
              check, and flags a net that a global, hierarchical or power label can carry off \
              the sheet as cross_sheet_unverified; set schematic_scope to 'hierarchy' to count \
-             pins across every reachable sheet. A net joined to a bus by a bus entry is not \
-             reported: when fewer than two pins were found it is listed in bus_connected_nets.",
+             pins across every reachable sheet, buses included. A net that goes through a bus \
+             to a sheet that was not checked is not reported: when fewer than two pins were \
+             found it is listed in bus_connected_nets.",
             json!({ "type": "object",
                 "properties": {
                     "schematic": { "type": "string" },
@@ -573,7 +575,7 @@ async fn handle_find_orphan_items(
     let mut all: Vec<serde_json::Value> = Vec::new();
     for sheet in &scoped.design.sheets {
         let (_, tree) = read_schematic(&sheet.instance.path)?;
-        let mut orphans = sheet_orphans(&tree, tolerance);
+        let mut orphans = sheet_orphans(&scoped, sheet, &tree, tolerance);
         for orphan in &mut orphans {
             scoped.locate(orphan, sheet);
         }
@@ -588,7 +590,12 @@ async fn handle_find_orphan_items(
 }
 
 /// Everything on one sheet that is attached to nothing.
-fn sheet_orphans(tree: &konnect_sexp::SexpNode, tolerance: f64) -> Vec<serde_json::Value> {
+fn sheet_orphans(
+    scoped: &ScopedCheck,
+    sheet: &DesignSheet,
+    tree: &konnect_sexp::SexpNode,
+    tolerance: f64,
+) -> Vec<serde_json::Value> {
     let wires = extract_wires(tree);
     let buses = extract_buses(tree);
     // Every net name, so the index is the same one every other tool builds. A
@@ -614,16 +621,23 @@ fn sheet_orphans(tree: &konnect_sexp::SexpNode, tolerance: f64) -> Vec<serde_jso
     // directly on a bare symbol pin or sheet pin. Only real labels are reported: a power
     // symbol that connects to nothing is an unconnected pin, below, and
     // reporting it twice would be a second answer to one question.
-    for label in index
-        .labels()
+    //
+    // KiCad also joins a label to a label at the same point, and calls the two
+    // dangling only when their net reaches no pin at all. A bus name needs
+    // nothing at its point: it joins its members by name.
+    for (label, net) in sheet
+        .labels
         .iter()
-        .filter(|label| label.kind != LabelKind::PowerSymbol)
+        .filter(|(label, _)| label.kind != LabelKind::PowerSymbol && !sheet.names_a_bus(label))
     {
-        if !index.on_wire(label.x, label.y)
-            && !index.on_bus(label.x, label.y)
-            && !index.has_pin(label.x, label.y)
-            && !index.has_sheet_pin(label.x, label.y)
-        {
+        let (x, y) = (label.x, label.y);
+        let joined_to_a_label = index.labels_at(x, y) >= 2 && scoped.may_reach_a_pin(*net);
+        let attached = index.on_wire(x, y)
+            || index.on_bus(x, y)
+            || index.has_pin(x, y)
+            || index.has_sheet_pin(x, y)
+            || joined_to_a_label;
+        if !attached {
             all.push(json!({
                 "type": "floating_label",
                 "net": label.net,
@@ -727,6 +741,9 @@ async fn handle_find_shorted_nets(
 struct ScopedCheck {
     hierarchy: bool,
     design: DesignNets,
+    /// Nets with a pin on them: a component's, a power symbol's, or one of a
+    /// sheet that was not read.
+    pinned_nets: HashSet<NetId>,
     /// Sheets found in the hierarchy, readable or not.
     sheet_instances: usize,
     schematic_files: usize,
@@ -746,9 +763,11 @@ impl ScopedCheck {
             Err(error) => return Ok(Err(error)),
         };
         if !hierarchy {
+            let design = DesignNets::load_file(sch_path)?;
             return Ok(Ok(ScopedCheck {
                 hierarchy,
-                design: DesignNets::load_file(sch_path)?,
+                pinned_nets: pinned_nets(&design),
+                design,
                 sheet_instances: 1,
                 schematic_files: 1,
                 diagnostics: Vec::new(),
@@ -772,12 +791,39 @@ impl ScopedCheck {
         }));
         Ok(Ok(ScopedCheck {
             hierarchy,
+            pinned_nets: pinned_nets(&design),
             design,
             sheet_instances: traversal.sheet_instances,
             schematic_files: traversal.schematic_files.len(),
             diagnostics,
             child_sheets_not_checked: Vec::new(),
         }))
+    }
+
+    /// Whether the net reaches a pin, or may do so on a sheet that this scope
+    /// does not hold.
+    fn may_reach_a_pin(&self, net: NetId) -> bool {
+        let sheets = &self.design.sheets;
+        self.pinned_nets.contains(&net)
+            || !self.design.complete
+            || self.design.continues_through_bus(net)
+            || sheets.iter().enumerate().any(|(ordinal, sheet)| {
+                sheet
+                    .labels
+                    .iter()
+                    .any(|(label, held)| *held == net && self.leaves_scope(ordinal, label))
+            })
+    }
+
+    /// Whether a label can carry its net to a sheet that was not checked. In
+    /// hierarchy scope only the supplied schematic can have a parent, which its
+    /// hierarchical labels lead to.
+    fn leaves_scope(&self, sheet: usize, label: &Label) -> bool {
+        if self.hierarchy {
+            sheet == 0 && label.kind == LabelKind::HierarchicalLabel
+        } else {
+            reaches_beyond_this_sheet(&label.kind)
+        }
     }
 
     /// Say which sheet an item is on. In file scope there is only one.
@@ -832,6 +878,23 @@ impl ScopedCheck {
         }
         CallToolResult::json(&body)
     }
+}
+
+fn pinned_nets(design: &DesignNets) -> HashSet<NetId> {
+    design
+        .sheets
+        .iter()
+        .flat_map(|sheet| {
+            let symbol_pins = sheet.units.iter().flat_map(|unit| &unit.pins);
+            symbol_pins.map(|pin| pin.net).chain(
+                sheet
+                    .sheet_pins
+                    .iter()
+                    .filter(|pin| !pin.followed)
+                    .map(|pin| pin.net),
+            )
+        })
+        .collect()
 }
 
 /// The sheet symbols a schematic places, by name and file.
@@ -939,10 +1002,11 @@ fn reaches_beyond_this_sheet(kind: &LabelKind) -> bool {
 /// once under the name KiCad's precedence gives it, and the flag means that a
 /// sheet it may reach was not read.
 ///
-/// A net that a bus entry joins to a bus is never in `nets`: the bus carries it
-/// to pins this tool does not trace. It is in `bus_connected_nets` when fewer
-/// than two pins were found, so leaving it out is visible. A label that names a
-/// bus is not a net at all and is in neither.
+/// Buses are followed by the names of their members, as far as the sheets that
+/// were read. A member of a bus that goes on to another sheet is never in
+/// `nets`: it is in `bus_connected_nets` when fewer than two pins were found, so
+/// leaving it out is visible. A label that names a bus is not a net at all and
+/// is in neither.
 ///
 /// # Response compatibility
 ///
@@ -1023,14 +1087,8 @@ async fn handle_find_single_pin_nets(
     let mut named_nets: Vec<NamedNet> = Vec::new();
     let mut position: HashMap<(NetId, Option<&str>), usize> = HashMap::new();
     for (ordinal, sheet) in design.sheets.iter().enumerate() {
-        let names_a_bus = |label: &Label| {
-            sheet
-                .bus_labels
-                .iter()
-                .any(|bus| bus.net == label.net && (bus.x, bus.y) == (label.x, label.y))
-        };
         for (label, net) in &sheet.labels {
-            if names_a_bus(label) {
+            if sheet.names_a_bus(label) {
                 continue;
             }
             // One entry per name on a sheet, one per net in a design, where a
@@ -1054,12 +1112,7 @@ async fn handle_find_single_pin_nets(
             let named = &mut named_nets[at];
             named.label_count += 1;
             named.kinds.insert(format!("{:?}", label.kind));
-            named.cross_sheet_unverified |= if scoped.hierarchy {
-                // The supplied sheet is itself a child of one nobody read.
-                ordinal == 0 && label.kind == LabelKind::HierarchicalLabel
-            } else {
-                reaches_beyond_this_sheet(&label.kind)
-            };
+            named.cross_sheet_unverified |= scoped.leaves_scope(ordinal, label);
             let path = sheet.instance.instance_path.as_str();
             if !named.sheets.contains(&path) {
                 named.sheets.push(path);
@@ -1103,7 +1156,7 @@ async fn handle_find_single_pin_nets(
         if scoped.hierarchy {
             entry["sheet_instance_paths"] = json!(named.sheets);
         }
-        if design.enters_a_bus(named.net) {
+        if design.continues_through_bus(named.net) {
             bus_connected.push(entry);
         } else {
             singles.push(entry);
@@ -2572,12 +2625,12 @@ mod hierarchy_scope_tests {
         // ORPHAN reaches no pin, which this tool reports as zero.
         assert_eq!(nets(&body, "nets"), ["LONE", "ORPHAN"], "{body}");
         assert_eq!(body["nets"][0]["cross_sheet_unverified"], false);
-        // One entry per side of the sheet boundary, which is not followed.
-        assert_eq!(
-            nets(&body, "bus_connected_nets"),
-            ["D0", "D0", "D1", "D1"],
-            "{body}"
-        );
+        assert_eq!(body["bus_connected_net_count"], 0, "followed: {body}");
+
+        // Without the sheet behind the bus, its members are not judged.
+        std::fs::remove_file(project.path().join("digital.kicad_sch")).unwrap();
+        let body = call(&project, ROOT, "find_single_pin_nets", Some("hierarchy")).await;
+        assert_eq!(nets(&body, "bus_connected_nets"), ["D0", "D1"], "{body}");
     }
 
     /// `VDD_ANA` in one sheet and `VDD_S` in another are one net by design. Two
@@ -2618,6 +2671,133 @@ mod hierarchy_scope_tests {
         assert_eq!(
             across[0]["sheet_instance_paths"].as_array().unwrap().len(),
             3
+        );
+    }
+
+    fn bus_project() -> tempfile::TempDir {
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/bus_by_name");
+        let tmp = tempfile::tempdir().unwrap();
+        for file in [
+            "bus_by_name.kicad_pro",
+            "bus_by_name.kicad_sch",
+            "left.kicad_sch",
+            "right.kicad_sch",
+        ] {
+            std::fs::copy(source.join(file), tmp.path().join(file)).unwrap();
+        }
+        tmp
+    }
+
+    const BUS_ROOT: &str = "bus_by_name.kicad_sch";
+
+    /// KiCad's ERC on this project: `label_dangling` for `NOWHERE` and for both
+    /// `DEAD` labels, which are on each other and on nothing else. Not for the
+    /// stacked `S` labels, nor for the bus names that stand alone.
+    #[tokio::test]
+    async fn floating_labels_match_kicads_erc() {
+        let project = bus_project();
+        let body = call(&project, BUS_ROOT, "find_orphan_items", Some("hierarchy")).await;
+        let floating: Vec<&str> = body["orphans"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| {
+                assert_eq!(item["type"], "floating_label", "{item}");
+                item["net"].as_str().unwrap()
+            })
+            .collect();
+        let mut sorted = floating.clone();
+        sorted.sort();
+        assert_eq!(sorted, ["DEAD", "DEAD", "NOWHERE"], "{body}");
+
+        let left = call(&project, "left.kicad_sch", "find_orphan_items", None).await;
+        assert_eq!(left["orphan_count"], 3, "{left}");
+    }
+
+    /// KiCad's ERC reports `isolated_pin_label` for `D3` and `ALONE` only. The
+    /// two nets without a pin are not in its netlist at all.
+    #[tokio::test]
+    async fn single_pin_nets_match_kicads_netlist() {
+        let project = bus_project();
+        let body = call(
+            &project,
+            BUS_ROOT,
+            "find_single_pin_nets",
+            Some("hierarchy"),
+        )
+        .await;
+        let found: Vec<(&str, u64)> = body["nets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|net| {
+                (
+                    net["net"].as_str().unwrap(),
+                    net["pin_count"].as_u64().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            found,
+            [("ALONE", 1), ("D3", 1), ("DEAD", 0), ("NOWHERE", 0)],
+            "{body}"
+        );
+        assert_eq!(body["bus_connected_net_count"], 0, "{body}");
+    }
+
+    /// One sheet alone cannot say what is behind its buses, and does say that.
+    #[tokio::test]
+    async fn a_bus_that_leaves_the_checked_sheets_is_disclosed() {
+        let project = bus_project();
+        let left = call(&project, "left.kicad_sch", "find_single_pin_nets", None).await;
+        assert_eq!(nets(&left, "nets"), ["DEAD", "NOWHERE", "S"], "{left}");
+        assert_eq!(
+            nets(&left, "bus_connected_nets"),
+            ["CK", "CS0", "CS1", "D0", "D1", "D2", "D3", "I2C1.SCL", "I2C1.SDA"],
+            "{left}"
+        );
+
+        std::fs::remove_file(project.path().join("right.kicad_sch")).unwrap();
+        let body = call(
+            &project,
+            BUS_ROOT,
+            "find_single_pin_nets",
+            Some("hierarchy"),
+        )
+        .await;
+        assert_eq!(body["status"], "partial");
+        // J31 on the root is D1's second pin, so D1 is settled without it.
+        assert_eq!(
+            nets(&body, "bus_connected_nets"),
+            ["CK", "CS0", "CS1", "D0", "D2", "D3", "I2C1.SCL", "I2C1.SDA"],
+            "{body}"
+        );
+    }
+
+    /// Two sheet pins called `{SPI}` with nothing between them are two buses.
+    /// KiCad's netlist then splits `CK`, `CS0` and `CS1`, one pin a side.
+    #[tokio::test]
+    async fn an_undrawn_bus_between_two_sheet_pins_is_a_break() {
+        let project = bus_project();
+        let root = project.path().join(BUS_ROOT);
+        let drawn = std::fs::read_to_string(&root).unwrap();
+        let cut = drawn.replace(
+            "(xy 76.2 78.74) (xy 127 78.74)",
+            "(xy 76.2 78.74) (xy 88.9 78.74)",
+        );
+        assert_ne!(cut, drawn);
+        std::fs::write(&root, cut).unwrap();
+        let body = call(
+            &project,
+            BUS_ROOT,
+            "find_single_pin_nets",
+            Some("hierarchy"),
+        )
+        .await;
+        assert_eq!(
+            nets(&body, "nets"),
+            ["ALONE", "CK", "CK", "CS0", "CS0", "CS1", "CS1", "D3", "DEAD", "NOWHERE"],
+            "{body}"
         );
     }
 }
