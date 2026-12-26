@@ -4170,8 +4170,8 @@ async fn handle_replace_component(
     // Ensure the new library symbol definition is present. Bail BEFORE writing:
     // a replace that can't embed its definition would leave the component
     // netlist-invisible (#34).
-    if !super::ensure_lib_symbol_in_schematic(&mut content, &new_lib_id, &src) {
-        return Ok(crate::tools::lib_symbol_not_found_error(&new_lib_id, &src));
+    if let Err(error) = super::ensure_lib_symbol_in_schematic(&mut content, &new_lib_id, &src) {
+        return Ok(error);
     }
 
     // A replacement changes pin geometry while preserving only symbol UUID,
@@ -5160,6 +5160,32 @@ mod tests {
         );
         let sch = cse::Schematic::load(&path).unwrap();
         assert_eq!(sch.symbols.by_reference("U1").unwrap().unit, 2);
+    }
+
+    /// dkadish/Konnect#32: on a CRLF sheet without a lib_symbols section the
+    /// replacement succeeded and the new definition was never saved.
+    #[tokio::test]
+    async fn replace_component_embeds_the_definition_in_a_crlf_file() {
+        let (dir, _env) = stub_symbol_dir();
+        let path = dir.path().join("crlf.kicad_sch");
+        let source = "(kicad_sch\n\t(version 20260306)\n\t(generator \"eeschema\")\n\t(uuid \"sheet-1\")\n\t(paper \"A4\")\n\t(symbol\n\t\t(lib_id \"Old:R\")\n\t\t(at 50.8 50.8 0)\n\t\t(unit 1)\n\t\t(uuid \"r1\")\n\t\t(property \"Reference\" \"R1\"\n\t\t\t(at 50.8 50.8 0)\n\t\t)\n\t\t(property \"Value\" \"1k\"\n\t\t\t(at 50.8 50.8 0)\n\t\t)\n\t\t(instances\n\t\t\t(project \"\"\n\t\t\t\t(path \"/sheet-1\"\n\t\t\t\t\t(reference \"R1\")\n\t\t\t\t\t(unit 1)\n\t\t\t\t)\n\t\t\t)\n\t\t)\n\t)\n)\n";
+        std::fs::write(&path, source.replace('\n', "\r\n")).unwrap();
+
+        let result = handle_replace_component(
+            &json!({
+                "schematic": path.display().to_string(),
+                "reference": "R1",
+                "new_lib_id": "Device:R"
+            }),
+            &test_ctx(),
+        )
+        .await
+        .unwrap();
+
+        assert!(!result.is_error, "{:?}", result.content);
+        let after = std::fs::read_to_string(&path).unwrap();
+        assert!(after.contains(STUB_MARKER), "{after}");
+        assert_eq!(after.matches('\n').count(), after.matches("\r\n").count());
     }
 
     #[tokio::test]

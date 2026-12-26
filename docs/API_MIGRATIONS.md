@@ -15,6 +15,15 @@ If an edit cannot be expressed on the existing text, such as one that reorders
 items, the whole file is still written from the model, with its line endings kept
 and a message on stderr.
 
+## Unreleased: `replace_component` always saves the new definition (patch release)
+
+On a sheet with Windows line endings and no `lib_symbols` section,
+`replace_component` reported success without saving the definition of the new
+symbol. Brackets in text could also put the definition in the wrong place, and a
+second replacement with the same symbol could embed it twice. The definition is
+now saved once in each of these cases. If a file has no place for it, the tool
+returns an error and writes nothing.
+
 ## Unreleased: omitted rectangular symbol pin coordinates are distributed (patch release)
 
 `create_symbol` no longer places every coordinate-less rectangular-unit pin at
