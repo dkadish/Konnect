@@ -143,15 +143,28 @@ pub fn tools() -> Vec<ToolDef> {
         ),
         tool!(
             "delete_schematic_net_label",
-            "Delete a net label by net name and position.",
+            "Delete one net, global or hierarchical label, named either by net, x and y \
+             or by uuid (from list_schematic_labels). When several labels of that net \
+             share the point, add label_type or use uuid; otherwise the call is refused \
+             and lists them.",
             json!({
                 "type": "object",
                 "properties": {
                     "schematic": { "type": "string" },
-                    "net": { "type": "string" },
-                    "x": { "type": "number" }, "y": { "type": "number" }
+                    "net": { "type": "string", "description": "Required without uuid" },
+                    "x": { "type": "number", "description": "Required without uuid" },
+                    "y": { "type": "number", "description": "Required without uuid" },
+                    "label_type": {
+                        "type": "string",
+                        "enum": ["net_label", "global_label", "hierarchical_label"],
+                        "description": "Only delete a label of this type"
+                    },
+                    "uuid": {
+                        "type": "string",
+                        "description": "UUID of the label. Any other argument given must match it."
+                    }
                 },
-                "required": ["schematic", "net", "x", "y"]
+                "required": ["schematic"]
             }),
             |args, ctx| async move { handle_delete_net_label(args, ctx).await }
         ),
@@ -1745,81 +1758,139 @@ async fn handle_delete_net_label(
     _ctx: &ToolContext,
 ) -> anyhow::Result<CallToolResult> {
     let sch_path = get_path(args, "schematic")?;
-    let net = match require_str(args, "net") {
-        Ok(v) => v.to_string(),
-        Err(e) => return Ok(e),
-    };
-    let target_x = match require_f64(args, "x") {
-        Ok(v) => v,
-        Err(e) => return Ok(e),
-    };
-    let target_y = match require_f64(args, "y") {
-        Ok(v) => v,
-        Err(e) => return Ok(e),
-    };
-
     let content = read_consistent(&sch_path)?;
-    let expected = content.clone();
 
     let labels = find_label_blocks(&content);
-    let named: Vec<&LabelBlock> = labels.iter().filter(|l| l.net == net).collect();
-
-    if named.is_empty() {
-        return Ok(CallToolResult::error(format!(
-            "No label named '{}' in this schematic",
-            net
-        )));
-    }
-
-    // Exact position match. Deleting the *nearest* label instead would silently
-    // remove a same-named label elsewhere on the sheet — same-named labels are
-    // how KiCAD joins nets, so they are the normal case, not an edge case.
-    let matched: Vec<&&LabelBlock> = named
-        .iter()
-        .filter(|l| same_point(l.x, target_x) && same_point(l.y, target_y))
-        .collect();
-
-    let label = match matched.as_slice() {
-        [one] => **one,
-        [] => {
-            let positions: Vec<String> = named
-                .iter()
-                .map(|l| format!("{} at ({}, {})", l.kind, l.x, l.y))
-                .collect();
-            return Ok(CallToolResult::error(format!(
-                "No label '{}' at ({}, {}). Found {} label(s) named '{}': {}",
-                net,
-                target_x,
-                target_y,
-                named.len(),
-                net,
-                positions.join("; ")
-            )));
-        }
-        _ => {
-            return Ok(CallToolResult::error(format!(
-                "{} labels named '{}' share position ({}, {}) — delete by uuid is not \
-                 supported yet; remove the duplicates in eeschema",
-                matched.len(),
-                net,
-                target_x,
-                target_y
-            )));
-        }
+    let label = match select_label(&labels, args) {
+        Ok(label) => label,
+        Err(refusal) => return Ok(refusal),
     };
 
     let (del_start, del_end) = find_block_with_leading_whitespace(&content, label.start)
         .ok_or_else(|| anyhow::anyhow!("Cannot parse label block"))?;
 
-    let kind = label.kind;
-    let edits = vec![SexpEdit::delete(del_start, del_end)];
-    let new_content = apply_edits(content, edits);
-    write_atomic_if_unchanged(&sch_path, &expected, &new_content)?;
+    let new_content = apply_edits(content.clone(), vec![SexpEdit::delete(del_start, del_end)]);
+    write_atomic_if_unchanged(&sch_path, &content, &new_content)?;
     Ok(CallToolResult::json(&json!({
-        "deleted_label": net,
-        "type": kind,
-        "at": { "x": target_x, "y": target_y }
+        "deleted_label": label.net,
+        "type": label.kind,
+        "uuid": label.uuid,
+        "at": { "x": label.x, "y": label.y }
     })))
+}
+
+/// The one label `args` names, by `uuid` or by `net` + `x` + `y`, or the
+/// refusal to return.
+///
+/// `label_type` narrows either form, and with a `uuid` every other argument
+/// given has to agree with it: a contradiction means the caller has the wrong
+/// label in mind.
+fn select_label<'a>(
+    labels: &'a [LabelBlock],
+    args: &serde_json::Value,
+) -> Result<&'a LabelBlock, CallToolResult> {
+    // Absent is allowed; present and of the wrong type is not.
+    let given = |key: &str| !args[key].is_null();
+    let text = |key: &str| given(key).then(|| require_str(args, key)).transpose();
+    let number = |key: &str| given(key).then(|| require_f64(args, key)).transpose();
+
+    let uuid = text("uuid")?;
+    let label_type = text("label_type")?;
+    if let Some(requested) = label_type {
+        if !LABEL_TAGS
+            .iter()
+            .any(|tag| label_type_name(tag) == requested)
+        {
+            return Err(crate::tools::invalid_arg(
+                "label_type",
+                "expected net_label, global_label or hierarchical_label",
+            ));
+        }
+    }
+    let of_type = |l: &LabelBlock| label_type.is_none_or(|t| label_type_name(l.kind) == t);
+
+    let (matched, target) = if let Some(uuid) = uuid {
+        let (net, x, y) = (text("net")?, number("x")?, number("y")?);
+        let matched: Vec<&LabelBlock> = labels.iter().filter(|l| l.uuid == uuid).collect();
+        if matched.is_empty() {
+            return Err(CallToolResult::error(format!(
+                "No label with uuid {uuid} in this schematic"
+            )));
+        }
+        let agrees = |l: &LabelBlock| {
+            of_type(l)
+                && net.is_none_or(|net| l.net == net)
+                && x.is_none_or(|x| same_point(l.x, x))
+                && y.is_none_or(|y| same_point(l.y, y))
+        };
+        if let Some(other) = matched.iter().find(|l| !agrees(l)) {
+            return Err(CallToolResult::error(format!(
+                "Label {uuid} is '{}', {} at ({}, {}), which does not match the other \
+                 arguments. Nothing was deleted.",
+                other.net,
+                label_type_name(other.kind),
+                other.x,
+                other.y
+            )));
+        }
+        (matched, format!("label uuid {uuid}"))
+    } else {
+        let net = require_str(args, "net")?;
+        let (x, y) = (require_f64(args, "x")?, require_f64(args, "y")?);
+
+        let named: Vec<&LabelBlock> = labels.iter().filter(|l| l.net == net).collect();
+        if named.is_empty() {
+            return Err(CallToolResult::error(format!(
+                "No label named '{net}' in this schematic"
+            )));
+        }
+
+        // Exact position match. Deleting the *nearest* label instead would silently
+        // remove a same-named label elsewhere on the sheet — same-named labels are
+        // how KiCAD joins nets, so they are the normal case, not an edge case.
+        let matched: Vec<&LabelBlock> = named
+            .iter()
+            .copied()
+            .filter(|l| same_point(l.x, x) && same_point(l.y, y) && of_type(l))
+            .collect();
+        if matched.is_empty() {
+            let positions: Vec<String> = named
+                .iter()
+                .map(|l| format!("{} at ({}, {})", l.kind, l.x, l.y))
+                .collect();
+            return Err(CallToolResult::error(format!(
+                "No {} '{}' at ({}, {}). Found {} label(s) named '{}': {}",
+                label_type.unwrap_or("label"),
+                net,
+                x,
+                y,
+                named.len(),
+                net,
+                positions.join("; ")
+            )));
+        }
+        (matched, format!("label '{net}' at ({x}, {y})"))
+    };
+
+    if let [one] = matched.as_slice() {
+        return Ok(one);
+    }
+    let listed: Vec<String> = matched
+        .iter()
+        .map(|l| format!("{} {}", label_type_name(l.kind), l.uuid))
+        .collect();
+    Err(CallToolResult::error_kind(
+        crate::mcp::error::ToolErrorKind::AmbiguousTarget {
+            target: target.clone(),
+            candidates: matched.iter().map(|l| l.uuid.clone()).collect(),
+        },
+        format!(
+            "{} labels match {target}: {}. Choose one with uuid, or with label_type if \
+             only one has that type. Nothing was deleted.",
+            matched.len(),
+            listed.join("; ")
+        ),
+    ))
 }
 
 /// One label block located in the raw file text.
@@ -1829,8 +1900,19 @@ struct LabelBlock {
     /// S-expression tag: `label`, `global_label`, or `hierarchical_label`.
     kind: &'static str,
     net: String,
+    /// Empty when the block carries none.
+    uuid: String,
     x: f64,
     y: f64,
+}
+
+/// The `label_type` argument that names a label tag, as
+/// `add_schematic_net_label` spells it.
+fn label_type_name(tag: &str) -> &str {
+    match tag {
+        "label" => "net_label",
+        other => other,
+    }
 }
 
 /// KiCAD's three label tags. `label` is the plain net label — the type
@@ -1866,6 +1948,7 @@ fn find_label_blocks(content: &str) -> Vec<LabelBlock> {
                 start: bs,
                 kind,
                 net: net.to_string(),
+                uuid: node.find_str("uuid").unwrap_or_default().to_string(),
                 x,
                 y,
             });
@@ -3645,6 +3728,130 @@ mod label_tests {
         let (_d, path) = sch_with(TWO_PLAIN);
         let result = delete(&path, "NOPE", 100.0, 100.0).await;
         assert!(result.is_error);
+    }
+
+    // ─── labels sharing a point ────────────────────────────────────────────
+
+    const LOCAL: &str = "a1a1a1a1-0000-4000-8000-000000000001";
+    const HIERARCHICAL: &str = "a1a1a1a1-0000-4000-8000-000000000002";
+    const LOCAL_TWIN: &str = "a1a1a1a1-0000-4000-8000-000000000003";
+
+    /// A block as KiCad 10 writes it.
+    fn label_block(tag: &str, uuid: &str) -> String {
+        let shape = match tag {
+            "label" => "",
+            _ => "\t\t(shape input)\n",
+        };
+        format!(
+            "\t({tag} \"SDA\"\n{shape}\t\t(at 101.6 76.2 0)\n\t\t(effects\n\t\t\t(font\n\t\t\t\t(size 1.27 1.27)\n\t\t\t)\n\t\t\t(justify left)\n\t\t)\n\t\t(uuid \"{uuid}\")\n\t)\n"
+        )
+    }
+
+    fn stacked_labels() -> (tempfile::TempDir, std::path::PathBuf) {
+        sch_with(&format!(
+            "{}{}{}",
+            label_block("label", LOCAL),
+            label_block("hierarchical_label", HIERARCHICAL),
+            label_block("label", LOCAL_TWIN)
+        ))
+    }
+
+    async fn delete_with(path: &std::path::Path, mut args: serde_json::Value) -> CallToolResult {
+        args["schematic"] = json!(path.display().to_string());
+        handle_delete_net_label(&args, &test_ctx()).await.unwrap()
+    }
+
+    fn body(result: &CallToolResult) -> serde_json::Value {
+        let crate::mcp::protocol::ToolContent::Text { text } = &result.content[0] else {
+            panic!("expected text");
+        };
+        serde_json::from_str(text).unwrap()
+    }
+
+    fn surviving(path: &std::path::Path) -> Vec<&'static str> {
+        let after = std::fs::read_to_string(path).unwrap();
+        [LOCAL, HIERARCHICAL, LOCAL_TWIN]
+            .into_iter()
+            .filter(|uuid| after.contains(uuid))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn stacked_labels_are_refused_with_their_types_and_uuids() {
+        let (_d, path) = stacked_labels();
+        let before = std::fs::read(&path).unwrap();
+        let result = delete(&path, "SDA", 101.6, 76.2).await;
+        assert!(result.is_error);
+        assert_eq!(
+            crate::mcp::error::extract_error_kind(&result).as_deref(),
+            Some("ambiguous_target")
+        );
+        let body = body(&result);
+        assert_eq!(
+            body["error"]["candidates"],
+            json!([LOCAL, LOCAL_TWIN, HIERARCHICAL])
+        );
+        let message = body.to_string();
+        for listed in [
+            format!("net_label {LOCAL}"),
+            format!("net_label {LOCAL_TWIN}"),
+            format!("hierarchical_label {HIERARCHICAL}"),
+        ] {
+            assert!(message.contains(&listed), "{listed} not in {message}");
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn a_label_type_chooses_between_stacked_labels() {
+        let (_d, path) = stacked_labels();
+        let args = |label_type: &str| json!({ "net": "SDA", "x": 101.6, "y": 76.2, "label_type": label_type });
+        let result = delete_with(&path, args("hierarchical_label")).await;
+        assert!(!result.is_error, "{:?}", result.content);
+        assert_eq!(body(&result)["uuid"], HIERARCHICAL);
+        assert_eq!(surviving(&path), [LOCAL, LOCAL_TWIN]);
+
+        // Two of the same type are still ambiguous, and no global label exists.
+        for label_type in ["net_label", "global_label", "nonsense"] {
+            let result = delete_with(&path, args(label_type)).await;
+            assert!(result.is_error, "{label_type}");
+        }
+        assert_eq!(surviving(&path), [LOCAL, LOCAL_TWIN]);
+    }
+
+    #[tokio::test]
+    async fn a_uuid_alone_chooses_one_label() {
+        let (_d, path) = stacked_labels();
+        let result = delete_with(&path, json!({ "uuid": LOCAL_TWIN })).await;
+        assert!(!result.is_error, "{:?}", result.content);
+        let body = body(&result);
+        assert_eq!(body["deleted_label"], "SDA");
+        assert_eq!(body["type"], "label");
+        assert_eq!(body["at"], json!({ "x": 101.6, "y": 76.2 }));
+        assert_eq!(surviving(&path), [LOCAL, HIERARCHICAL]);
+    }
+
+    /// A UUID that contradicts the other arguments, or names something that is
+    /// not a label, deletes nothing.
+    #[tokio::test]
+    async fn a_uuid_must_agree_with_everything_else_given() {
+        let (_d, path) = stacked_labels();
+        let before = std::fs::read(&path).unwrap();
+        for args in [
+            json!({ "uuid": LOCAL, "net": "SCL" }),
+            json!({ "uuid": LOCAL, "x": 1.27 }),
+            json!({ "uuid": LOCAL, "y": 1.27 }),
+            json!({ "uuid": LOCAL, "label_type": "hierarchical_label" }),
+            // The sheet's own UUID.
+            json!({ "uuid": "3af69a4c-1faa-40bd-91dc-c4fc245c4cbd" }),
+            json!({ "uuid": 7 }),
+            json!({ "uuid": LOCAL, "x": "101.6" }),
+            json!({ "net": "SDA", "x": 101.6 }),
+        ] {
+            let result = delete_with(&path, args.clone()).await;
+            assert!(result.is_error, "{args}: {:?}", result.content);
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), before);
     }
 
     // ─── justify / rotation ────────────────────────────────────────────────
