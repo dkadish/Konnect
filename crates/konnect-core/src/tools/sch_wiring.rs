@@ -31,7 +31,8 @@ pub fn tools() -> Vec<ToolDef> {
         tool!(
             "add_wire",
             "Add a wire segment between two points. The wire must be horizontal or vertical. \
-             T-junctions are automatically detected and junction dots inserted.",
+             T-junctions are automatically detected and junction dots inserted; \
+             the response lists them in junctions_added.",
             json!({
                 "type": "object",
                 "properties": {
@@ -45,7 +46,8 @@ pub fn tools() -> Vec<ToolDef> {
         ),
         tool!(
             "batch_add_wire",
-            "Add multiple wire segments in a single file read/write cycle.",
+            "Add multiple wire segments in a single file read/write cycle. Junction \
+             dots inserted at T-junctions are listed in junctions_added.",
             json!({
                 "type": "object",
                 "properties": {
@@ -298,7 +300,8 @@ pub fn tools() -> Vec<ToolDef> {
             "add_junction",
             "Add a junction dot at a point where wires cross or T-intersect, or where \
              a pin lands mid-wire. A junction alone connects a mid-wire pin; \
-             splitting the wire is not required.",
+             splitting the wire is not required. A point that already carries a \
+             junction is left alone and reported.",
             json!({
                 "type": "object",
                 "properties": {
@@ -311,7 +314,8 @@ pub fn tools() -> Vec<ToolDef> {
         ),
         tool!(
             "batch_add_junction",
-            "Add multiple junction dots in a single file read/write cycle.",
+            "Add multiple junction dots in a single file read/write cycle. Points that \
+             already carry a junction are left alone and reported.",
             json!({
                 "type": "object",
                 "properties": {
@@ -320,7 +324,8 @@ pub fn tools() -> Vec<ToolDef> {
                         "type": "array",
                         "items": {
                             "type": "object",
-                            "properties": { "x": { "type": "number" }, "y": { "type": "number" } }
+                            "properties": { "x": { "type": "number" }, "y": { "type": "number" } },
+                            "required": ["x", "y"]
                         }
                     }
                 },
@@ -479,7 +484,10 @@ fn pins_mid_segment(pins: &[(f64, f64)], x1: f64, y1: f64, x2: f64, y2: f64) -> 
 /// wire made, so an unguarded loop re-emits a dot at every existing T on every
 /// call — quadratic in a batch. `insert_wire_with_junctions` guards the same
 /// way on the string path.
-fn add_missing_junctions(sch: &mut cse::Schematic, positions: &[(f64, f64)]) {
+///
+/// Returns the positions that gained a dot, for the caller to report.
+fn add_missing_junctions(sch: &mut cse::Schematic, positions: &[(f64, f64)]) -> Vec<(f64, f64)> {
+    let mut added = Vec::new();
     for &(x, y) in positions {
         if !sch
             .junctions
@@ -487,8 +495,17 @@ fn add_missing_junctions(sch: &mut cse::Schematic, positions: &[(f64, f64)]) {
             .any(|j| konnect_sexp::geometry::points_coincident(x, y, j.x, j.y, 0.01))
         {
             sch.add_junction(x, y);
+            added.push((x, y));
         }
     }
+    added
+}
+
+fn points_json(points: &[(f64, f64)]) -> serde_json::Value {
+    points
+        .iter()
+        .map(|(x, y)| json!({ "x": x, "y": y }))
+        .collect()
 }
 
 pub(crate) fn insert_wire_with_junctions(
@@ -602,16 +619,20 @@ async fn handle_add_wire(
     let junctions = find_t_junctions(&existing_wires, 0.01);
 
     sch.add_wire(x1, y1, x2, y2);
-    add_missing_junctions(&mut sch, &junctions);
+    let mut junctions_added = add_missing_junctions(&mut sch, &junctions);
     // Pins the new wire passes over mid-segment also need junction dots.
     let (_, tree) = read_schematic(&sch_path)?;
     let pins = crate::tools::all_pin_endpoints(&tree);
-    add_missing_junctions(&mut sch, &pins_mid_segment(&pins, x1, y1, x2, y2));
+    junctions_added.extend(add_missing_junctions(
+        &mut sch,
+        &pins_mid_segment(&pins, x1, y1, x2, y2),
+    ));
     sch.overwrite()?;
 
-    Ok(CallToolResult::json(
-        &json!({ "added_wire": { "x1": x1, "y1": y1, "x2": x2, "y2": y2 } }),
-    ))
+    Ok(CallToolResult::json(&json!({
+        "added_wire": { "x1": x1, "y1": y1, "x2": x2, "y2": y2 },
+        "junctions_added": points_json(&junctions_added)
+    })))
 }
 
 async fn handle_batch_add_wire(
@@ -642,6 +663,7 @@ async fn handle_batch_add_wire(
 
     let mut sch = cse::Schematic::load(&sch_path)?;
     let mut added = 0usize;
+    let mut junctions_added: Vec<(f64, f64)> = Vec::new();
 
     // Pin endpoints are fixed for the whole batch (only wires change below).
     let pins = read_schematic(&sch_path)
@@ -668,14 +690,20 @@ async fn handle_batch_add_wire(
         let junctions = find_t_junctions(&existing_wires, 0.01);
 
         sch.add_wire(x1, y1, x2, y2);
-        add_missing_junctions(&mut sch, &junctions);
+        junctions_added.extend(add_missing_junctions(&mut sch, &junctions));
         // Pins this wire passes over mid-segment also need junction dots.
-        add_missing_junctions(&mut sch, &pins_mid_segment(&pins, x1, y1, x2, y2));
+        junctions_added.extend(add_missing_junctions(
+            &mut sch,
+            &pins_mid_segment(&pins, x1, y1, x2, y2),
+        ));
         added += 1;
     }
 
     sch.overwrite()?;
-    Ok(CallToolResult::json(&json!({ "added_wires": added })))
+    Ok(CallToolResult::json(&json!({
+        "added_wires": added,
+        "junctions_added": points_json(&junctions_added)
+    })))
 }
 
 async fn handle_delete_wire(
@@ -2459,7 +2487,12 @@ async fn handle_add_junction(
     };
 
     let mut sch = cse::Schematic::load(&sch_path)?;
-    sch.add_junction(x, y);
+    if add_missing_junctions(&mut sch, &[(x, y)]).is_empty() {
+        return Ok(CallToolResult::json(&json!({
+            "added_junction": null,
+            "junction_already_present": { "x": x, "y": y }
+        })));
+    }
     sch.overwrite()?;
     Ok(CallToolResult::json(
         &json!({ "added_junction": { "x": x, "y": y } }),
@@ -2475,14 +2508,42 @@ async fn handle_batch_add_junction(
         Ok(a) => a.clone(),
         Err(e) => return Ok(e),
     };
-    let mut sch = cse::Schematic::load(&sch_path)?;
-    for pos in &positions {
-        let x = pos["x"].as_f64().unwrap_or(0.0);
-        let y = pos["y"].as_f64().unwrap_or(0.0);
-        sch.add_junction(x, y);
+    // Read every position before touching the sheet, so a malformed batch
+    // changes nothing (as batch_add_wire does, #234).
+    let mut points = Vec::with_capacity(positions.len());
+    for (i, pos) in positions.iter().enumerate() {
+        let coordinate = |key: &str| {
+            pos[key].as_f64().ok_or_else(|| {
+                crate::tools::invalid_arg(
+                    &format!("positions[{i}].{key}"),
+                    "missing or not a number",
+                )
+            })
+        };
+        match (coordinate("x"), coordinate("y")) {
+            (Ok(x), Ok(y)) => points.push((x, y)),
+            (Err(e), _) | (_, Err(e)) => return Ok(e),
+        }
     }
-    sch.overwrite()?;
-    Ok(CallToolResult::json(&json!({ "added": positions.len() })))
+
+    let mut sch = cse::Schematic::load(&sch_path)?;
+    let mut added = Vec::new();
+    let mut already_present = Vec::new();
+    for point in points {
+        if add_missing_junctions(&mut sch, &[point]).is_empty() {
+            already_present.push(point);
+        } else {
+            added.push(point);
+        }
+    }
+    if !added.is_empty() {
+        sch.overwrite()?;
+    }
+    Ok(CallToolResult::json(&json!({
+        "added": added.len(),
+        "junctions_added": points_json(&added),
+        "junctions_already_present": points_json(&already_present)
+    })))
 }
 
 async fn handle_connect_to_net(
@@ -3028,6 +3089,131 @@ mod unit_aware_wiring_tests {
         assert!(!result.is_error, "{:?}", result.content);
         for (x, y) in tees {
             assert_eq!(junctions_at(&path, x, y), 1, "T at ({x}, {y})");
+        }
+    }
+
+    fn response(result: &CallToolResult) -> serde_json::Value {
+        let crate::mcp::protocol::ToolContent::Text { text } = &result.content[0] else {
+            panic!("expected text content");
+        };
+        serde_json::from_str(text).unwrap()
+    }
+
+    /// A caller that adds wires and then dots the same points must learn from
+    /// the wire response that the dots are already there.
+    #[tokio::test]
+    async fn wire_tools_report_the_junctions_they_add() {
+        let (_d, path) = bare_schematic();
+        let (wires, tees) = rail_and_taps();
+        let expected: Vec<_> = tees
+            .iter()
+            .map(|(x, y)| json!({ "x": x, "y": y }))
+            .collect();
+        let result = handle_batch_add_wire(
+            &json!({ "schematic": path.display().to_string(), "wires": wires }),
+            &test_ctx(),
+        )
+        .await
+        .unwrap();
+        let body = response(&result);
+        assert_eq!(body["added_wires"], 4);
+        assert_eq!(body["junctions_added"], json!(expected));
+
+        // One more tap: only its own dot is new.
+        let mut args = json!({ "x1": 121.92, "y1": 101.6, "x2": 121.92, "y2": 106.68 });
+        args["schematic"] = json!(path.display().to_string());
+        let result = handle_add_wire(&args, &test_ctx()).await.unwrap();
+        assert_eq!(
+            response(&result)["junctions_added"],
+            json!([{ "x": 121.92, "y": 101.6 }])
+        );
+
+        // And a wire that touches nothing reports none.
+        args["y1"] = json!(50.8);
+        args["y2"] = json!(55.88);
+        let result = handle_add_wire(&args, &test_ctx()).await.unwrap();
+        assert_eq!(response(&result)["junctions_added"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn adding_a_junction_where_one_exists_changes_nothing_and_says_so() {
+        let (_d, path) = bare_schematic();
+        let args = json!({ "schematic": path.display().to_string(), "x": 101.6, "y": 101.6 });
+        let first = handle_add_junction(&args, &test_ctx()).await.unwrap();
+        assert_eq!(
+            response(&first)["added_junction"],
+            json!({ "x": 101.6, "y": 101.6 })
+        );
+        let before = std::fs::read(&path).unwrap();
+
+        let second = handle_add_junction(&args, &test_ctx()).await.unwrap();
+        assert!(!second.is_error, "{:?}", second.content);
+        let body = response(&second);
+        assert_eq!(body["added_junction"], json!(null));
+        assert_eq!(
+            body["junction_already_present"],
+            json!({ "x": 101.6, "y": 101.6 })
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn batch_add_junction_skips_and_reports_points_already_dotted() {
+        let (_d, path) = bare_schematic();
+        let sch = path.display().to_string();
+        let a = json!({ "x": 101.6, "y": 101.6 });
+        let b = json!({ "x": 111.76, "y": 101.6 });
+        let result = handle_batch_add_junction(
+            &json!({ "schematic": sch, "positions": [a, b, a] }),
+            &test_ctx(),
+        )
+        .await
+        .unwrap();
+        let body = response(&result);
+        assert_eq!(body["added"], 2);
+        assert_eq!(body["junctions_added"], json!([a, b]));
+        assert_eq!(body["junctions_already_present"], json!([a]));
+        assert_eq!(junctions_at(&path, 101.6, 101.6), 1);
+
+        let before = std::fs::read(&path).unwrap();
+        let result = handle_batch_add_junction(
+            &json!({ "schematic": sch, "positions": [a, b] }),
+            &test_ctx(),
+        )
+        .await
+        .unwrap();
+        let body = response(&result);
+        assert_eq!(body["added"], 0);
+        assert_eq!(body["junctions_already_present"], json!([a, b]));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    /// A missing coordinate used to become a real junction at 0.
+    #[tokio::test]
+    async fn batch_add_junction_refuses_a_missing_coordinate_before_writing() {
+        for (bad, field) in [
+            (json!({ "x": 111.76 }), "positions[1].y"),
+            (json!({ "y": 111.76 }), "positions[1].x"),
+            (json!({ "x": "111.76", "y": 1.27 }), "positions[1].x"),
+        ] {
+            let (_d, path) = bare_schematic();
+            let before = std::fs::read(&path).unwrap();
+            let result = handle_batch_add_junction(
+                &json!({
+                    "schematic": path.display().to_string(),
+                    "positions": [{ "x": 101.6, "y": 101.6 }, bad]
+                }),
+                &test_ctx(),
+            )
+            .await
+            .unwrap();
+            assert!(result.is_error, "{:?}", result.content);
+            assert!(
+                format!("{:?}", result.content).contains(field),
+                "{:?}",
+                result.content
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), before);
         }
     }
 

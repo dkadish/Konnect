@@ -3,6 +3,19 @@
 Konnect's tool schemas are public API. This file records intentional argument
 removals and the supported replacement workflow.
 
+## Unreleased: junction tools skip points already dotted (patch release)
+
+`add_junction` and `batch_add_junction` used to stack a second junction on a
+point that already had one. They now leave such a point alone. `add_junction`
+then answers `added_junction: null` with the point in
+`junction_already_present`, and writes nothing. `batch_add_junction` counts only
+new dots in `added`, and lists every point in either `junctions_added` or
+`junctions_already_present`. A position without a numeric `x` or `y` is refused
+before anything is written; it used to become a junction at 0.
+
+`add_wire` and `batch_add_wire` list the dots they inserted in
+`junctions_added`. Their existing fields are unchanged.
+
 ## Unreleased: omitted rectangular symbol pin coordinates are distributed (patch release)
 
 `create_symbol` no longer places every coordinate-less rectangular-unit pin at
