@@ -6,6 +6,7 @@
 use crate::mcp::error::ToolErrorKind;
 use crate::mcp::protocol::CallToolResult;
 use crate::tool;
+use crate::tools::footprint_metadata::quote_string;
 use crate::tools::{get_path, require_array, require_str, ToolContext, ToolDef};
 use konnect_schematic_editor::types::fmt_f64;
 use konnect_sexp::parser::{parse_sexp, SexpNode};
@@ -235,7 +236,7 @@ pub fn tools() -> Vec<ToolDef> {
                 "type": "object",
                 "properties": {
                     "library_path": { "type": "string", "description": "Path to .kicad_sym library file" },
-                    "name": { "type": "string", "description": "Symbol name" },
+                    "name": { "type": "string", "description": "Symbol name. KiCad reserves \", \\, :, < and > here and stores them as tokens such as {colon}; the response gives the stored name, which is the one to use in a lib_id." },
                     "reference_prefix": { "type": "string", "description": "Default reference prefix (e.g. 'U')" },
                     "value": { "type": "string", "description": "Default value string" },
                     "datasheet": { "type": "string", "description": "Datasheet URL or path (default empty). A '~' is written as an empty string — carrying it fails ERC's library-match check." },
@@ -3077,17 +3078,17 @@ fn emit_pin(
     name_font: f64,
 ) -> String {
     format!(
-        "\n    (pin {} {} (at {} {} {})\n      (length {})\n      (name \"{}\" (effects (font (size {} {}))))\n      (number \"{}\" (effects (font (size {} {}))))\n    )",
+        "\n    (pin {} {} (at {} {} {})\n      (length {})\n      (name {} (effects (font (size {} {}))))\n      (number {} (effects (font (size {} {}))))\n    )",
         pin_type,
         style,
         fmt_f64(x),
         fmt_f64(y),
         fmt_f64(angle),
         fmt_f64(length),
-        name,
+        quote_string(name),
         name_font,
         name_font,
-        number,
+        quote_string(number),
         PIN_TEXT,
         PIN_TEXT
     )
@@ -4186,6 +4187,25 @@ impl BuiltUnit {
     }
 }
 
+/// `name` as KiCad stores a symbol name. KiCad reserves these characters in
+/// library identifiers and cannot load a library that uses them in a symbol
+/// name, even escaped; its symbol editor writes the tokens instead and shows
+/// the characters again.
+fn stored_symbol_name(name: &str) -> String {
+    let mut stored = String::with_capacity(name.len());
+    for character in name.chars() {
+        match character {
+            '"' => stored.push_str("{dblquote}"),
+            '\\' => stored.push_str("{backslash}"),
+            ':' => stored.push_str("{colon}"),
+            '<' => stored.push_str("{lt}"),
+            '>' => stored.push_str("{gt}"),
+            other => stored.push(other),
+        }
+    }
+    stored
+}
+
 async fn handle_create_symbol(
     args: &serde_json::Value,
     _ctx: &ToolContext,
@@ -4203,6 +4223,14 @@ async fn handle_create_symbol(
         Err(e) => return Ok(e),
     };
     let value_str = args["value"].as_str().unwrap_or(name);
+    if name.contains(char::is_control) {
+        return Ok(invalid_library_argument(
+            "name",
+            "must not contain control characters; KiCad cannot load such a symbol",
+        ));
+    }
+    let name = stored_symbol_name(name);
+    let name = name.as_str();
     // `~` is KiCAD's legacy "no datasheet" placeholder. Its library loader
     // normalises it to the empty string and its schematic lib_symbols loader
     // does not, so a symbol carrying `~` never matches its own library copy in
@@ -4471,16 +4499,20 @@ async fn handle_create_symbol(
     };
     let visible_property = |name: &str, value: &str, y: f64| {
         format!(
-            "\n    (property \"{name}\" \"{value}\" (at 0 {y:.4} 0) \
+            "\n    (property {} {} (at 0 {y:.4} 0) \
              (show_name no) (do_not_autoplace no) \
-             (effects (font (size 1.27 1.27))))"
+             (effects (font (size 1.27 1.27))))",
+            quote_string(name),
+            quote_string(value)
         )
     };
     let hidden_property = |name: &str, value: &str| {
         format!(
-            "\n    (property \"{name}\" \"{value}\" (at 0 0 0) \
+            "\n    (property {} {} (at 0 0 0) \
              (show_name no) (do_not_autoplace no) (hide yes) \
-             (effects (font (size 1.27 1.27))))"
+             (effects (font (size 1.27 1.27))))",
+            quote_string(name),
+            quote_string(value)
         )
     };
 
@@ -9271,6 +9303,104 @@ mod tests {
             rc.contains("(pin input inverted (at "),
             "inverted style on a rectangle pin:\n{rc}"
         );
+    }
+
+    /// KiCad 10.0.8 reads each of these escaped values back unchanged, and
+    /// cannot load the library at all when a quote is written as it is.
+    #[tokio::test]
+    async fn create_symbol_escapes_every_text_value() {
+        let text = "A\"B\\nC)(";
+        let pin = |number: &str| json!({"number": format!("{number}\"\\"), "name": text, "type": "input"});
+        for body in [
+            json!({"pins": [pin("1")]}),
+            json!({"units": [{"pins": [pin("1")]}], "power_pins": [
+                {"number": "9\"\\", "name": text, "type": "power_in", "x": 0, "y": 0}
+            ]}),
+            json!({"glyph": "inverter", "pins": [
+                pin("1"),
+                {"number": "2\"\\", "name": text, "type": "output"}
+            ]}),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let lib = tmp.path().join("escaped.kicad_sym");
+            let mut args = json!({
+                "library_path": lib.to_string_lossy(),
+                "name": "ESC", "reference_prefix": "U\"\\", "value": text, "datasheet": text
+            });
+            args.as_object_mut()
+                .unwrap()
+                .extend(body.as_object().unwrap().clone());
+            let result = handle_create_symbol(&args, &test_ctx()).await.unwrap();
+            assert!(!result.is_error, "{result:?}");
+
+            let written = std::fs::read_to_string(&lib).unwrap();
+            let root = parse_sexp(&written).unwrap();
+            assert_eq!(top_level_symbol_names(&written).unwrap(), ["ESC"]);
+            let symbol = root.find("symbol").unwrap();
+            let property = |name: &str| {
+                symbol
+                    .find_all("property")
+                    .into_iter()
+                    .find(|p| p.get(1).and_then(SexpNode::as_str) == Some(name))
+                    .and_then(|p| p.get(2)?.as_str())
+            };
+            assert_eq!(property("Reference"), Some("U\"\\"), "{written}");
+            assert_eq!(property("Value"), Some(text), "{written}");
+            assert_eq!(property("Datasheet"), Some(text), "{written}");
+            let pins = descendants_with_head(symbol, "pin");
+            assert!(!pins.is_empty());
+            for pin in pins {
+                assert_eq!(pin.find_str("name"), Some(text), "{written}");
+                assert!(
+                    pin.find_str("number").unwrap().ends_with("\"\\"),
+                    "{written}"
+                );
+            }
+        }
+    }
+
+    /// KiCad refuses to load a library that holds a symbol named with one of
+    /// these characters, escaped or not; it stores its own token instead.
+    #[tokio::test]
+    async fn create_symbol_stores_a_name_with_reserved_characters_as_kicad_does() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = tmp.path().join("named.kicad_sym");
+        let args = json!({
+            "library_path": lib.to_string_lossy(),
+            "name": "A\"B\\C:D<E>F/G", "reference_prefix": "U",
+            "pins": [{"number": "1", "name": "IN", "type": "input"}]
+        });
+        let result = handle_create_symbol(&args, &test_ctx()).await.unwrap();
+        assert!(!result.is_error, "{result:?}");
+
+        let stored = "A{dblquote}B{backslash}C{colon}D{lt}E{gt}F/G";
+        let body: serde_json::Value = serde_json::from_str(&result_text(&result)).unwrap();
+        assert_eq!(body["symbol"], stored);
+        let written = std::fs::read_to_string(&lib).unwrap();
+        assert_eq!(top_level_symbol_names(&written).unwrap(), [stored]);
+        assert!(
+            written.contains(&format!("(symbol \"{stored}_0_1\"")),
+            "{written}"
+        );
+        // The Value field is ordinary text, so it keeps the name as given.
+        assert!(
+            written.contains("(property \"Value\" \"A\\\"B\\\\C:D<E>F/G\""),
+            "{written}"
+        );
+    }
+
+    #[tokio::test]
+    async fn create_symbol_refuses_a_name_with_control_characters() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = tmp.path().join("control.kicad_sym");
+        let args = json!({
+            "library_path": lib.to_string_lossy(), "name": "A\nB", "reference_prefix": "U",
+            "pins": [{"number": "1", "name": "IN", "type": "input"}]
+        });
+        let result = handle_create_symbol(&args, &test_ctx()).await.unwrap();
+        let body: serde_json::Value = serde_json::from_str(&result_text(&result)).unwrap();
+        assert_eq!(body["error"]["field"], "name", "{body}");
+        assert!(!lib.exists());
     }
 
     #[tokio::test]
