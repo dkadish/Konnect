@@ -1,4 +1,5 @@
-//! `library` toolset — create and manage footprints, symbols, and KiCAD library tables.
+//! `library` toolset — create and manage footprints and symbols — and
+//! `library_tables`, the entries of the KiCAD library tables.
 //!
 //! Operations are file-based (S-expression manipulation + directory scanning).
 //! No IPC or kicad-cli is required for most tools.
@@ -242,58 +243,6 @@ pub fn tools() -> Vec<ToolDef> {
             |args, ctx| async move { handle_edit_footprint_pad(args, ctx).await }
         ),
         tool!(
-            "register_footprint_library",
-            "Register a local footprint library directory in the KiCAD global or project library table.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "library_path": { "type": "string", "description": "Path to .pretty directory" },
-                    "nickname": { "type": "string", "description": "Library nickname" },
-                    "scope": {
-                        "type": "string",
-                        "enum": ["global", "project"],
-                        "description": "Scope: 'global' or 'project'",
-                        "default": "project"
-                    },
-                    "project": { "type": "string", "description": "Path to the .kicad_pro file, or to the project directory that holds it (required for project scope)" },
-                    "replace_existing": {
-                        "type": "boolean",
-                        "description": "Replace the URI of an existing nickname instead of leaving it unchanged",
-                        "default": false
-                    }
-                },
-                "required": ["library_path", "nickname"]
-            }),
-            |args, ctx| async move { handle_register_footprint_library(args, ctx).await }
-        ),
-        tool!(
-            "unregister_footprint_library",
-            "Remove one footprint library entry, by nickname, from the KiCad global or project \
-             library table. The library itself is not deleted and every other entry is left as it \
-             was. `in_use` reports whether saved project files still refer to the nickname; this \
-             does not block the removal.",
-            unregister_library_schema(),
-            |args, ctx| async move { handle_unregister_footprint_library(args, ctx).await }
-        ),
-        tool!(
-            "list_footprint_libraries",
-            "List all registered footprint libraries (global and optionally project-level).",
-            json!({
-                "type": "object",
-                "properties": {
-                    "project": { "type": "string", "description": "Path to the .kicad_pro file, or to the project directory that holds it, to include project libraries (optional)" },
-                    "scope": {
-                        "type": "string",
-                        "enum": ["global", "project", "all"],
-                        "description": "Scope: 'global', 'project', or 'all'",
-                        "default": "all"
-                    }
-                },
-                "required": []
-            }),
-            |args, ctx| async move { handle_list_footprint_libraries(args, ctx).await }
-        ),
-        tool!(
             "create_symbol",
             "Create a new KiCAD schematic symbol and append it to a .kicad_sym library file. \
              Supports single-unit symbols (via `pins`) and multi-unit parts like dual/quad \
@@ -432,60 +381,6 @@ pub fn tools() -> Vec<ToolDef> {
             |args, ctx| async move { handle_list_symbols_in_library(args, ctx).await }
         ),
         tool!(
-            "register_symbol_library",
-            "Register a .kicad_sym library file in the KiCAD global or project symbol table. \
-             Reports whether the entry was inserted, left unchanged, or updated — an existing \
-             nickname is kept as-is unless replace_existing is set.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "library_path": { "type": "string", "description": "Path to .kicad_sym file" },
-                    "nickname": { "type": "string", "description": "Library nickname" },
-                    "scope": {
-                        "type": "string",
-                        "enum": ["global", "project"],
-                        "description": "Scope: 'global' or 'project'",
-                        "default": "project"
-                    },
-                    "project": { "type": "string", "description": "Path to the .kicad_pro file, or to the project directory that holds it (required for project scope)" },
-                    "replace_existing": {
-                        "type": "boolean",
-                        "description": "Replace the URI of an existing nickname instead of leaving it unchanged",
-                        "default": false
-                    }
-                },
-                "required": ["library_path", "nickname"]
-            }),
-            |args, ctx| async move { handle_register_symbol_library(args, ctx).await }
-        ),
-        tool!(
-            "unregister_symbol_library",
-            "Remove one symbol library entry, by nickname, from the KiCad global or project \
-             library table. The library itself is not deleted and every other entry is left as it \
-             was. `in_use` reports whether saved project files still refer to the nickname; this \
-             does not block the removal.",
-            unregister_library_schema(),
-            |args, ctx| async move { handle_unregister_symbol_library(args, ctx).await }
-        ),
-        tool!(
-            "list_symbol_libraries",
-            "List all registered symbol libraries (global and optionally project-level).",
-            json!({
-                "type": "object",
-                "properties": {
-                    "project": { "type": "string", "description": "Path to the .kicad_pro file, or to the project directory that holds it, to include project libraries (optional)" },
-                    "scope": {
-                        "type": "string",
-                        "enum": ["global", "project", "all"],
-                        "description": "Scope: 'global', 'project', or 'all'",
-                        "default": "all"
-                    }
-                },
-                "required": []
-            }),
-            |args, ctx| async move { handle_list_symbol_libraries(args, ctx).await }
-        ),
-        tool!(
             "search_symbols",
             "Search for symbols across all registered libraries by name or keyword.",
             json!({
@@ -575,6 +470,119 @@ pub fn tools() -> Vec<ToolDef> {
         tools.insert(after_create_footprint + offset, tool);
     }
     tools
+}
+
+/// The `library_tables` toolset: entries of the `sym-lib-table` and `fp-lib-table`
+/// files, as opposed to what is inside a library.
+pub fn table_tools() -> Vec<ToolDef> {
+    vec![
+        tool!(
+            "register_footprint_library",
+            "Register a local footprint library directory in the KiCAD global or project library table.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "library_path": { "type": "string", "description": "Path to .pretty directory" },
+                    "nickname": { "type": "string", "description": "Library nickname" },
+                    "scope": {
+                        "type": "string",
+                        "enum": ["global", "project"],
+                        "description": "Scope: 'global' or 'project'",
+                        "default": "project"
+                    },
+                    "project": { "type": "string", "description": "Path to the .kicad_pro file, or to the project directory that holds it (required for project scope)" },
+                    "replace_existing": {
+                        "type": "boolean",
+                        "description": "Replace the URI of an existing nickname instead of leaving it unchanged",
+                        "default": false
+                    }
+                },
+                "required": ["library_path", "nickname"]
+            }),
+            |args, ctx| async move { handle_register_footprint_library(args, ctx).await }
+        ),
+        tool!(
+            "unregister_footprint_library",
+            "Remove one footprint library entry, by nickname, from the KiCad global or project \
+             library table. The library itself is not deleted and every other entry is left as it \
+             was. `in_use` reports whether saved project files still refer to the nickname; this \
+             does not block the removal.",
+            unregister_library_schema(),
+            |args, ctx| async move { handle_unregister_footprint_library(args, ctx).await }
+        ),
+        tool!(
+            "list_footprint_libraries",
+            "List all registered footprint libraries (global and optionally project-level).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string", "description": "Path to the .kicad_pro file, or to the project directory that holds it, to include project libraries (optional)" },
+                    "scope": {
+                        "type": "string",
+                        "enum": ["global", "project", "all"],
+                        "description": "Scope: 'global', 'project', or 'all'",
+                        "default": "all"
+                    }
+                },
+                "required": []
+            }),
+            |args, ctx| async move { handle_list_footprint_libraries(args, ctx).await }
+        ),
+        tool!(
+            "register_symbol_library",
+            "Register a .kicad_sym library file in the KiCAD global or project symbol table. \
+             Reports whether the entry was inserted, left unchanged, or updated — an existing \
+             nickname is kept as-is unless replace_existing is set.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "library_path": { "type": "string", "description": "Path to .kicad_sym file" },
+                    "nickname": { "type": "string", "description": "Library nickname" },
+                    "scope": {
+                        "type": "string",
+                        "enum": ["global", "project"],
+                        "description": "Scope: 'global' or 'project'",
+                        "default": "project"
+                    },
+                    "project": { "type": "string", "description": "Path to the .kicad_pro file, or to the project directory that holds it (required for project scope)" },
+                    "replace_existing": {
+                        "type": "boolean",
+                        "description": "Replace the URI of an existing nickname instead of leaving it unchanged",
+                        "default": false
+                    }
+                },
+                "required": ["library_path", "nickname"]
+            }),
+            |args, ctx| async move { handle_register_symbol_library(args, ctx).await }
+        ),
+        tool!(
+            "unregister_symbol_library",
+            "Remove one symbol library entry, by nickname, from the KiCad global or project \
+             library table. The library itself is not deleted and every other entry is left as it \
+             was. `in_use` reports whether saved project files still refer to the nickname; this \
+             does not block the removal.",
+            unregister_library_schema(),
+            |args, ctx| async move { handle_unregister_symbol_library(args, ctx).await }
+        ),
+        tool!(
+            "list_symbol_libraries",
+            "List all registered symbol libraries (global and optionally project-level).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string", "description": "Path to the .kicad_pro file, or to the project directory that holds it, to include project libraries (optional)" },
+                    "scope": {
+                        "type": "string",
+                        "enum": ["global", "project", "all"],
+                        "description": "Scope: 'global', 'project', or 'all'",
+                        "default": "all"
+                    }
+                },
+                "required": []
+            }),
+            |args, ctx| async move { handle_list_symbol_libraries(args, ctx).await }
+        ),
+    ]
 }
 
 // ─── Handlers ─────────────────────────────────────────────────────────────────
@@ -7088,10 +7096,10 @@ mod tests {
 
     #[test]
     fn register_footprint_library_schema_exposes_opt_in_replacement() {
-        let registration = tools()
+        let registration = table_tools()
             .into_iter()
             .find(|tool| tool.name == "register_footprint_library")
-            .expect("library must expose register_footprint_library");
+            .expect("library_tables must expose register_footprint_library");
         let replace = &registration.input_schema["properties"]["replace_existing"];
 
         assert_eq!(replace["type"], "boolean");
@@ -12310,6 +12318,7 @@ mod argument_error_kind_tests {
         for (tool_name, args, field) in cases {
             let def = tools()
                 .into_iter()
+                .chain(table_tools())
                 .find(|t| t.name == tool_name)
                 .unwrap_or_else(|| panic!("{tool_name} is registered"));
 

@@ -3,6 +3,14 @@
 Konnect's tool schemas are public API. This file records intentional argument
 removals and the supported replacement workflow.
 
+## Unreleased: library registration tools move to `library_tables` (minor release)
+
+`register_symbol_library`, `register_footprint_library`, `list_symbol_libraries`
+and `list_footprint_libraries` moved from the `library` toolset to the new
+`library_tables`, together with the new `unregister_symbol_library` and
+`unregister_footprint_library`. `library` had grown past 20 tools. Load
+`library_tables` before calling them. Arguments and results are unchanged.
+
 ## Unreleased: `rename_project` refuses a file that changed mid-rename (patch release)
 
 `rename_project` used to read each file it rewrites and write it back

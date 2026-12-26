@@ -50,7 +50,7 @@ Thank you to everyone who built Konnect with us.
 Rust binary — that lets Claude and other AI assistants design schematics and PCBs
 through the [Model Context Protocol](https://modelcontextprotocol.io) (MCP).
 
-**233 tools across 21 on-demand toolsets.** Schematic capture, PCB layout and
+**233 tools across 22 on-demand toolsets.** Schematic capture, PCB layout and
 routing, ERC/DRC, design-review audits, JLCPCB part search, reference
 circuits, and a full manufacturing export pipeline — with bundled skills and agents
 that teach Claude KiCAD conventions out of the box.

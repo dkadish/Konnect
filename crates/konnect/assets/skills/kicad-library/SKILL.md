@@ -22,9 +22,9 @@ using Konnect MCP tools. ALL modifications go through MCP tools — never edit
 load_toolset('library')    # search_symbols, search_footprints, create_symbol, create_footprint,
                            # edit_symbol_pin,
                            # edit_footprint_pad, set_footprint_graphics, set_footprint_metadata,
-                           # set_footprint_models, get_footprint_info, register_symbol_library,
-                           # register_footprint_library, get_symbol_info,
+                           # set_footprint_models, get_footprint_info, get_symbol_info,
                            # set_symbol_properties
+load_toolset('library_tables') # register, unregister and list libraries
 load_toolset('pcb_components') # update_footprints_from_library for placed instances
 ```
 
@@ -518,6 +518,6 @@ Dimension format: `LxW` in mm (body dimensions, not pad-to-pad).
 7. **Mark pin 1 clearly** — both on symbol and footprint silkscreen
 8. **Use project scope by default** — avoid polluting global libraries
 9. **Name footprints per IPC** — consistent naming helps future reuse
-10. **Load toolsets first** — check `get_active_toolsets()` and load `library` before starting
+10. **Load toolsets first** — check `get_active_toolsets()` and load `library` before starting, and `library_tables` to register a library
 11. **Use layer-scoped graphic edits deliberately** — `replace` and `delete` affect every
     supported primitive on the selected layer

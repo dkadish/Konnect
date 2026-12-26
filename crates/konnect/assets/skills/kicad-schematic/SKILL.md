@@ -29,7 +29,8 @@ load_toolset('project')          # save_project before formal checks
 Load additional toolsets as needed:
 
 ```
-load_toolset('library')          # search_symbols, get_symbol_info, list_symbol_libraries
+load_toolset('library')          # search_symbols, get_symbol_info
+load_toolset('library_tables')   # list_symbol_libraries, register_symbol_library
 load_toolset('sch_batch')        # batch operations for 3+ items
 ```
 

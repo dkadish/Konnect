@@ -106,9 +106,15 @@ pub static ALL_TOOLSETS: &[ToolsetMeta] = &[
     },
     ToolsetMeta {
         name: "library",
-        description: "Search, register, and author symbol and footprint libraries — create symbols and footprints, edit pins, pads, graphics, metadata and 3D models",
+        description: "Search and author symbol and footprint libraries — create symbols and footprints, edit pins, pads, graphics, metadata and 3D models",
         category: "library",
-        tool_count: 21,
+        tool_count: 15,
+    },
+    ToolsetMeta {
+        name: "library_tables",
+        description: "Register, unregister and list the symbol and footprint libraries in the KiCAD global and project library tables",
+        category: "library",
+        tool_count: 6,
     },
     ToolsetMeta {
         name: "integration",
@@ -187,6 +193,7 @@ fn build_tools_for(name: &str) -> Option<Vec<ToolDef>> {
         "placement" => Some(placement::tools()),
         "pcb_export" => Some(pcb_export::tools()),
         "library" => Some(library::tools()),
+        "library_tables" => Some(library::table_tools()),
         "integration" => Some(integration::tools()),
         "verification" => Some(verification::tools()),
         "config" => Some(config::tools()),
