@@ -45,6 +45,7 @@ pub(crate) struct NetId(usize);
 
 pub(crate) struct DesignPin {
     pub(crate) pin: LibPin,
+    pub(crate) at: (f64, f64),
     pub(crate) net: NetId,
 }
 
@@ -60,6 +61,18 @@ pub(crate) struct DesignSheet {
     pub(crate) units: Vec<DesignUnit>,
     /// Every net-naming item, power symbols included, with its net.
     pub(crate) labels: Vec<(Label, NetId)>,
+    pub(crate) sheet_pins: Vec<DesignSheetPin>,
+    /// The labels that name a bus. A bus is a bundle and not a net, though
+    /// `labels` holds these too.
+    pub(crate) bus_labels: Vec<Label>,
+}
+
+/// A pin of a sheet symbol, seen from the sheet that holds the symbol.
+pub(crate) struct DesignSheetPin {
+    pub(crate) at: (f64, f64),
+    pub(crate) net: NetId,
+    /// Whether the sheet it leads into is part of this [`DesignNets`].
+    pub(crate) followed: bool,
 }
 
 pub(crate) struct DesignNets {
@@ -72,6 +85,8 @@ pub(crate) struct DesignNets {
     names: HashMap<NetId, String>,
     aliases: HashMap<NetId, BTreeSet<String>>,
     through_bus: HashSet<NetId>,
+    bus_entries: HashSet<NetId>,
+    design_wide_names: HashMap<NetId, BTreeSet<String>>,
 }
 
 /// Union-find over the nets of every sheet.
@@ -105,17 +120,30 @@ impl Links {
     }
 }
 
+/// A pin, where it is, and its link node.
+type UnjoinedPin = (LibPin, (f64, f64), usize);
+
 /// A sheet whose items hold their link nodes, before the sheets are joined.
 struct UnjoinedSheet {
     instance: SchematicSheetInstance,
     symbol_instances: usize,
-    units: Vec<(SymbolInstance, Vec<(LibPin, usize)>)>,
+    units: Vec<(SymbolInstance, Vec<UnjoinedPin>)>,
     /// The flag marks a `(power local)` symbol.
     labels: Vec<(Label, usize, bool)>,
-    /// Sheet symbol UUID and pin name, with the node the pin sits on.
-    sheet_pins: Vec<(String, String, usize)>,
-    /// Nodes that tap a bus which leaves this sheet.
+    sheet_pins: Vec<UnjoinedSheetPin>,
+    bus_labels: Vec<Label>,
+    /// Nodes that a bus entry connects to a bus.
     bus_nodes: Vec<usize>,
+    /// Whether any bus of this sheet goes on to another sheet.
+    bus_leaves_sheet: bool,
+}
+
+struct UnjoinedSheetPin {
+    /// Instance path of the sheet it leads into.
+    child: String,
+    name: String,
+    at: (f64, f64),
+    node: usize,
 }
 
 impl DesignNets {
@@ -140,9 +168,23 @@ impl DesignNets {
         let mut best: HashMap<NetId, (u8, usize, String)> = HashMap::new();
         let mut aliases: HashMap<NetId, BTreeSet<String>> = HashMap::new();
         let mut through_bus = HashSet::new();
+        let mut bus_entries = HashSet::new();
+        let mut design_wide_names: HashMap<NetId, BTreeSet<String>> = HashMap::new();
+        let read: HashSet<String> = unjoined
+            .iter()
+            .map(|sheet| sheet.instance.instance_path.clone())
+            .collect();
         let mut sheets = Vec::new();
         for sheet in unjoined {
             let depth = sheet.instance.instance_path.matches('/').count();
+            for (label, node, local) in &sheet.labels {
+                if is_design_wide(label, *local) {
+                    design_wide_names
+                        .entry(NetId(links.find(*node)))
+                        .or_default()
+                        .insert(label.net.clone());
+                }
+            }
             let labels: Vec<(Label, NetId)> = sheet
                 .labels
                 .into_iter()
@@ -161,12 +203,13 @@ impl DesignNets {
                     best.insert(*net, candidate);
                 }
             }
-            through_bus.extend(
-                sheet
-                    .bus_nodes
-                    .into_iter()
-                    .map(|node| NetId(links.find(node))),
-            );
+            for node in sheet.bus_nodes {
+                let net = NetId(links.find(node));
+                bus_entries.insert(net);
+                if sheet.bus_leaves_sheet {
+                    through_bus.insert(net);
+                }
+            }
             sheets.push(DesignSheet {
                 instance: sheet.instance,
                 symbol_instances: sheet.symbol_instances,
@@ -177,14 +220,25 @@ impl DesignNets {
                         instance,
                         pins: pins
                             .into_iter()
-                            .map(|(pin, node)| DesignPin {
+                            .map(|(pin, at, node)| DesignPin {
                                 pin,
+                                at,
                                 net: NetId(links.find(node)),
                             })
                             .collect(),
                     })
                     .collect(),
                 labels,
+                sheet_pins: sheet
+                    .sheet_pins
+                    .into_iter()
+                    .map(|pin| DesignSheetPin {
+                        at: pin.at,
+                        net: NetId(links.find(pin.node)),
+                        followed: read.contains(&pin.child),
+                    })
+                    .collect(),
+                bus_labels: sheet.bus_labels,
             });
         }
         DesignNets {
@@ -197,6 +251,8 @@ impl DesignNets {
                 .collect(),
             aliases,
             through_bus,
+            bus_entries,
+            design_wide_names,
         }
     }
 
@@ -237,6 +293,20 @@ impl DesignNets {
     pub(crate) fn continues_through_bus(&self, net: NetId) -> bool {
         self.through_bus.contains(&net)
     }
+
+    /// Whether a bus entry connects the net to a bus on any sheet.
+    pub(crate) fn enters_a_bus(&self, net: NetId) -> bool {
+        self.bus_entries.contains(&net)
+    }
+
+    /// The names that global labels and global power symbols give each net that
+    /// has one. Unlike a sheet pin's name against the label inside, two of these
+    /// on one net are two nets joined.
+    pub(crate) fn design_wide_names(&self) -> impl Iterator<Item = (NetId, &BTreeSet<String>)> {
+        self.design_wide_names
+            .iter()
+            .map(|(net, names)| (*net, names))
+    }
 }
 
 fn read_sheet(
@@ -263,14 +333,20 @@ fn read_sheet(
             LabelKind::GlobalLabel | LabelKind::HierarchicalLabel
         ) && on_bus(label.x, label.y)
     }) || named_sheet_pins.iter().any(|(_, _, (x, y))| on_bus(*x, *y));
-    let bus_nodes = if bus_leaves_sheet {
-        bus_entry_wire_points(tree, &buses)
-            .into_iter()
-            .map(|(x, y)| node(x, y))
-            .collect()
-    } else {
-        Vec::new()
+    let bus_nodes = bus_entry_wire_points(tree, &buses)
+        .into_iter()
+        .map(|(x, y)| node(x, y))
+        .collect();
+    let on_wire = |x: f64, y: f64| {
+        wires
+            .iter()
+            .any(|wire| point_on_segment(x, y, wire.x1, wire.y1, wire.x2, wire.y2, 0.01))
     };
+    let bus_labels = labels
+        .iter()
+        .filter(|label| on_bus(label.x, label.y) && !on_wire(label.x, label.y))
+        .cloned()
+        .collect();
 
     let local_power = local_power_symbols(tree);
     UnjoinedSheet {
@@ -283,7 +359,7 @@ fn read_sheet(
                     .into_iter()
                     .map(|(pin, transform)| {
                         let (x, y) = pin_endpoint(&pin, transform);
-                        (pin, node(x, y))
+                        (pin, (x, y), node(x, y))
                     })
                     .collect();
                 (instance, pins)
@@ -291,7 +367,12 @@ fn read_sheet(
             .collect(),
         sheet_pins: named_sheet_pins
             .into_iter()
-            .map(|(sheet, name, (x, y))| (sheet, name, node(x, y)))
+            .map(|(sheet, name, (x, y))| UnjoinedSheetPin {
+                child: format!("{}{sheet}/", instance.instance_path),
+                name,
+                at: (x, y),
+                node: node(x, y),
+            })
             .collect(),
         labels: labels
             .into_iter()
@@ -305,19 +386,16 @@ fn read_sheet(
                 (label, at, local)
             })
             .collect(),
+        bus_labels,
         bus_nodes,
+        bus_leaves_sheet,
     }
 }
 
 fn join_sheets(sheets: &[UnjoinedSheet], links: &mut Links) {
     let mut design_wide: HashMap<&str, usize> = HashMap::new();
     for (label, node, local) in sheets.iter().flat_map(|sheet| &sheet.labels) {
-        let is_global = match label.kind {
-            LabelKind::GlobalLabel => true,
-            LabelKind::PowerSymbol => !local,
-            LabelKind::NetLabel | LabelKind::HierarchicalLabel => false,
-        };
-        if is_global {
+        if is_design_wide(label, *local) {
             let anchor = *design_wide.entry(&label.net).or_insert(*node);
             links.union(anchor, *node);
         }
@@ -328,17 +406,26 @@ fn join_sheets(sheets: &[UnjoinedSheet], links: &mut Links) {
         .map(|sheet| (sheet.instance.instance_path.as_str(), sheet))
         .collect();
     for parent in sheets {
-        for (sheet_uuid, name, pin_node) in &parent.sheet_pins {
-            let child = format!("{}{sheet_uuid}/", parent.instance.instance_path);
-            let Some(child) = by_instance.get(child.as_str()) else {
+        for pin in &parent.sheet_pins {
+            let Some(child) = by_instance.get(pin.child.as_str()) else {
                 continue;
             };
             for (label, node, _) in &child.labels {
-                if label.kind == LabelKind::HierarchicalLabel && label.net == *name {
-                    links.union(*pin_node, *node);
+                if label.kind == LabelKind::HierarchicalLabel && label.net == pin.name {
+                    links.union(pin.node, *node);
                 }
             }
         }
+    }
+}
+
+/// Whether a label names its net on every sheet. `local` marks a
+/// `(power local)` symbol.
+fn is_design_wide(label: &Label, local: bool) -> bool {
+    match label.kind {
+        LabelKind::GlobalLabel => true,
+        LabelKind::PowerSymbol => !local,
+        LabelKind::NetLabel | LabelKind::HierarchicalLabel => false,
     }
 }
 

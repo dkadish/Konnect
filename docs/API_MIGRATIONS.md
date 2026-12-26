@@ -2255,3 +2255,28 @@ listed once with `sheet_instances`.
 
 The capacitance check also applies to the default file scope. Otherwise file
 scope still sees one sheet and gives the same answers as before.
+
+## Unreleased: connectivity checks state their scope and can cover the hierarchy (minor release)
+
+`find_orphan_items`, `find_shorted_nets` and `find_single_pin_nets` read one file
+and did not say so, so a clean root sheet looked like a clean design. They now
+take `schematic_scope` (`"file"`, the default, or `"hierarchy"`) as the audits do.
+
+Every response adds `schematic_scope`, `status`, `coverage` and `diagnostics`.
+
+- File scope adds `child_sheets_not_checked`, the name and file of each sheet the
+  file places, and a `note` when there are any.
+- Hierarchy scope adds `sheets_checked`, and `source` and `sheet_instance_path` on
+  each item. `status` is `partial` when a sheet could not be read. A sheet used
+  twice is checked twice.
+- `find_shorted_nets` in hierarchy scope also reports two global names joined
+  through sheet pins, with `across_sheets` and `sheet_instance_paths`. Different
+  names on the two sides of a sheet pin are not a short.
+- `find_single_pin_nets` in hierarchy scope counts pins over the joined net and
+  lists each net once, with `sheet_instance_paths`.
+
+**`find_single_pin_nets` reports fewer nets in both scopes.** A net that a bus
+entry joins to a bus is not in `nets` or `single_pin_net_count`. When fewer than
+two pins were found it is in the new `bus_connected_nets`, since the pins behind
+the bus are not traced. A label that names a bus, such as `D[0..7]`, is no longer
+reported as a net without pins.

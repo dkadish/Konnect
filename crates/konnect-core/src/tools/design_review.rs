@@ -291,7 +291,7 @@ fn audit_sheet_decoupling(design: &DesignNets, facts: &NetFacts, sheet: usize) -
             continue;
         }
 
-        for DesignPin { pin, net } in &unit.pins {
+        for DesignPin { pin, net, .. } in &unit.pins {
             // By name: VCC, VDD, VBUS, 3V3 and the like.
             if !is_power_pin_name(&pin.name) {
                 continue;
@@ -522,7 +522,7 @@ fn audit_sheet_connections(design: &DesignNets, facts: &NetFacts, sheet: usize) 
         }
 
         // Check for reset pins without pull-up
-        for DesignPin { pin, net } in pins {
+        for DesignPin { pin, net, .. } in pins {
             let name_upper = pin.name.to_uppercase();
             if !(name_upper.contains("RESET") || name_upper.contains("NRST") || name_upper == "RST")
                 || name_upper.contains("OUT")
@@ -957,11 +957,11 @@ impl AuditAggregate {
 }
 
 #[derive(Default)]
-struct SchematicHierarchyTraversal {
-    sheet_instances: usize,
-    schematic_files: Vec<PathBuf>,
-    auditable_instances: Vec<SchematicSheetInstance>,
-    diagnostics: Vec<Value>,
+pub(crate) struct SchematicHierarchyTraversal {
+    pub(crate) sheet_instances: usize,
+    pub(crate) schematic_files: Vec<PathBuf>,
+    pub(crate) auditable_instances: Vec<SchematicSheetInstance>,
+    pub(crate) diagnostics: Vec<Value>,
     seen_files: HashSet<PathBuf>,
 }
 
@@ -1027,7 +1027,7 @@ fn collect_hierarchy(
     }
 }
 
-fn inspect_hierarchy(root_path: &Path) -> anyhow::Result<SchematicHierarchyTraversal> {
+pub(crate) fn inspect_hierarchy(root_path: &Path) -> anyhow::Result<SchematicHierarchyTraversal> {
     let project_name = project_name_for(root_path);
     let mut hierarchy_visited = HashSet::new();
     let hierarchy =
@@ -1106,7 +1106,7 @@ fn inspect_board_coverage(path: &Path) -> anyhow::Result<BoardReviewCoverage> {
     })
 }
 
-fn requested_schematic_scope(args: &Value) -> Result<&'static str, CallToolResult> {
+pub(crate) fn requested_schematic_scope(args: &Value) -> Result<&'static str, CallToolResult> {
     match args.get("schematic_scope") {
         None | Some(Value::Null) => Ok("file"),
         Some(Value::String(scope)) if scope == "file" => Ok("file"),
@@ -1119,7 +1119,7 @@ fn requested_schematic_scope(args: &Value) -> Result<&'static str, CallToolResul
     }
 }
 
-fn decorate_file_audit_result(body: &mut Value, symbol_instances: usize) {
+pub(crate) fn decorate_file_audit_result(body: &mut Value, symbol_instances: usize) {
     body["schematic_scope"] = json!("file");
     body["status"] = json!("complete");
     body["coverage"] = json!({
