@@ -3,6 +3,30 @@
 Konnect's tool schemas are public API. This file records intentional argument
 removals and the supported replacement workflow.
 
+## Unreleased: `update_footprints_from_library` reads the board back (patch release)
+
+After an apply, the tool reads the footprints back and compares them with what
+it sent. `status: "applied"` now means that every changed footprint was
+confirmed. If one differs, is gone, or the board cannot be read, the status is
+the new value `uncertain`, `diagnostics` names each footprint and what differs
+(`board_readback_differs` or `board_readback_failed`), and `coverage.*.applied`
+counts only confirmed footprints. KiCad has accepted the commit in that case, so
+`undo` still applies: inspect the board before repeating the update.
+
+When KiCad's answer to the commit itself is lost, the tool returns the
+`ipc_outcome_unknown` error. It used to report `conflict`, which says that
+nothing was changed.
+
+Library properties now keep their `unlocked` setting too. `(unlocked yes)` on a
+property no longer refuses the footprint, and an ordinary property is no longer
+sent as unlocked, so a board refreshed by an earlier version can show one more
+metadata change. As before, only the values of Datasheet and Description are
+refreshed.
+
+The comparison no longer counts what KiCad adds when it reports a footprint, such
+as each child's parent. A dry run used to list such footprints as changed every
+time, also straight after an apply.
+
 ## Unreleased: footprint text keeps its `unlocked` setting (patch release)
 
 `update_footprints_from_library` accepts `(fp_text user ... (unlocked yes) ...)`

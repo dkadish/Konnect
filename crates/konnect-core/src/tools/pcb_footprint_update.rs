@@ -295,12 +295,46 @@ pub(crate) async fn handle_update_footprints_from_library(
                 return Ok(plan_response(&plan, false));
             }
 
-            let update_count = plan.prepared_items.len();
+            let sent = std::mem::take(&mut plan.prepared_items);
             client.run_commit("Update footprints from libraries", |client| {
-                client.update_items_in(document, std::mem::take(&mut plan.prepared_items))
+                client.update_items_in(document.clone(), sent.clone())
             })?;
-            plan.coverage.selected.applied = plan.coverage.selected.planned;
-            plan.coverage.changed.applied = update_count;
+            // From here on the board may have changed, so a failure to read it
+            // back is part of the answer. As an error it would come out as a
+            // conflict, which promises that nothing was applied.
+            let differing = match client
+                .get_items_in(document, ObjectType::KotPcbFootprint)
+                .and_then(|on_board| differences_from_sent(&sent, &on_board))
+            {
+                Ok(differences) => {
+                    let differing = differences.len();
+                    for (reference, detail) in differences {
+                        plan.diagnostics.push(UpdateDiagnostic {
+                            code: "board_readback_differs".to_string(),
+                            message: format!(
+                                "KiCad accepted the update, but footprint '{reference}' {detail}. \
+                                 Inspect it before relying on it or repeating the update."
+                            ),
+                            reference: Some(reference),
+                        });
+                    }
+                    differing
+                }
+                Err(error) => {
+                    plan.diagnostics.push(UpdateDiagnostic {
+                        code: "board_readback_failed".to_string(),
+                        message: format!(
+                            "KiCad accepted the update, but the board could not be read back to \
+                             confirm it: {error:#}. Run the dry run again to see what is on the \
+                             board."
+                        ),
+                        reference: None,
+                    });
+                    sent.len()
+                }
+            };
+            plan.coverage.selected.applied = plan.coverage.selected.planned - differing;
+            plan.coverage.changed.applied = sent.len() - differing;
             plan.coverage.unchanged.applied = plan.coverage.unchanged.planned;
             plan.coverage.skipped_unlinked.applied = plan.coverage.skipped_unlinked.planned;
             Ok(plan_response(&plan, true))
@@ -316,6 +350,13 @@ pub(crate) async fn handle_update_footprints_from_library(
             reason.premise()
         )),
         BoardWrite::Refused(result) => {
+            // A conflict says that nothing was applied, which an uncertain
+            // commit does not show.
+            if crate::mcp::error::extract_error_kind(&result).as_deref()
+                == Some("ipc_outcome_unknown")
+            {
+                return Ok(result);
+            }
             let message = result
                 .content
                 .into_iter()
@@ -327,6 +368,62 @@ pub(crate) async fn handle_update_footprints_from_library(
             preflight_conflict(message)
         }
     })
+}
+
+/// The footprints whose copy on the board is not what was sent, each with what
+/// differs. Compared the way the plan compares, so a footprint that passes
+/// here is one the next dry run has nothing to say about.
+fn differences_from_sent(
+    sent: &[prost_types::Any],
+    on_board: &[prost_types::Any],
+) -> Result<Vec<(String, String)>> {
+    use kiapi::board::types::FootprintInstance;
+
+    let decode = |item: &prost_types::Any| {
+        FootprintInstance::decode(item.value.as_slice()).context("invalid board footprint")
+    };
+    let on_board = on_board.iter().map(decode).collect::<Result<Vec<_>>>()?;
+    let mut differences = Vec::new();
+    for item in sent {
+        let sent = decode(item)?;
+        let reference = field_text(&sent.reference_field);
+        let Some(found) = on_board.iter().find(|found| found.id == sent.id) else {
+            differences.push((reference, "is no longer on the board".to_string()));
+            continue;
+        };
+        let nets = sent
+            .definition
+            .iter()
+            .flat_map(|definition| &definition.items)
+            .filter(|item| item.type_url.ends_with("kiapi.board.types.Pad"))
+            .filter_map(|item| kiapi::board::types::Pad::decode(item.value.as_slice()).ok())
+            .filter_map(|pad| Some((pad.number, pad.net.filter(|net| !net.name.is_empty())?)))
+            .collect();
+        // Named as in the plan's `changed_domains` and `preserved`.
+        let domains = serde_json::to_value(changed_domains(&sent, found)?)?;
+        let preserved = serde_json::to_value(PreservedState::derive(&sent, found, &nets))?;
+        let mut differing = domains
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|domain| domain.as_str().map(str::to_string))
+            .collect::<Vec<_>>();
+        differing.extend(
+            preserved
+                .as_object()
+                .into_iter()
+                .flatten()
+                .filter(|(_, kept)| **kept == json!(false))
+                .map(|(name, _)| name.clone()),
+        );
+        if !differing.is_empty() {
+            differences.push((
+                reference,
+                format!("differs from what was sent in: {}", differing.join(", ")),
+            ));
+        }
+    }
+    Ok(differences)
 }
 
 fn snapshot_routed_nets(
@@ -375,7 +472,11 @@ fn snapshot_routed_nets(
 fn plan_response(plan: &UpdatePlan, applied: bool) -> CallToolResult {
     CallToolResult::json(&json!({
         "status": if applied {
-            "applied"
+            if plan.diagnostics.is_empty() {
+                "applied"
+            } else {
+                "uncertain"
+            }
         } else {
             match plan.status {
                 PlanStatus::Ready => "ready",
@@ -833,6 +934,7 @@ fn parse_library_property(
     let mut layer = None;
     let mut hidden = None;
     let mut knockout = None;
+    let mut unlocked = None;
     let mut attributes = None;
     let mut identifier = None;
 
@@ -891,6 +993,13 @@ fn parse_library_property(
                 }
                 knockout = Some(property_yes_no(clause, name, "knockout")?);
             }
+            // Carried as the inverse of IPC's `TextAttributes.keep_upright`.
+            "unlocked" => {
+                if unlocked.is_some() {
+                    bail!("property '{name}' contains duplicate 'unlocked' clauses");
+                }
+                unlocked = Some(property_yes_no(clause, name, "unlocked")?);
+            }
             "uuid" | "tstamp" => {
                 if let Some(previous) = identifier {
                     bail!(
@@ -932,6 +1041,7 @@ fn parse_library_property(
     attributes.angle = Some(kiapi::common::types::Angle {
         value_degrees: rotation,
     });
+    attributes.keep_upright = !unlocked.unwrap_or(false);
     Ok(Some(kiapi::board::types::Field {
         id: None,
         name: name.to_string(),
@@ -1752,8 +1862,15 @@ fn transform_library_property(
     } else {
         local_angle
     };
+    let angle = local_angle + footprint_rotation;
     attributes.angle = Some(kiapi::common::types::Angle {
-        value_degrees: readable_property_angle(local_angle + footprint_rotation),
+        // Text that KiCad does not keep upright is drawn at the angle it is
+        // given, so folding that angle would turn it around.
+        value_degrees: if attributes.keep_upright {
+            readable_property_angle(angle)
+        } else {
+            angle.rem_euclid(360.0)
+        },
     });
     if is_back {
         attributes.mirrored = !attributes.mirrored;
@@ -1983,20 +2100,35 @@ fn normalized_items(
             if suffix == "Pad" {
                 let mut pad = kiapi::board::types::Pad::decode(item.value.as_slice())?;
                 pad.id = None;
+                pad.parent = None;
                 pad.net = None;
                 pad.pad_to_die_length = None;
                 pad.symbol_pin = None;
                 pad.pad_to_die_delay = None;
                 if let Some(stack) = pad.pad_stack.as_mut() {
                     stack.layers.sort_unstable();
+                    // KiCad reports corner ratios and an anchor for every pad,
+                    // also for shapes that have no use for them.
+                    for copper in &mut stack.copper_layers {
+                        use kiapi::board::types::PadStackShape as Shape;
+                        if !matches!(
+                            copper.shape(),
+                            Shape::PssRoundrect | Shape::PssChamferedrect
+                        ) {
+                            copper.corner_rounding_ratio = 0.0;
+                        }
+                        if copper.shape() != Shape::PssChamferedrect {
+                            copper.chamfer_ratio = 0.0;
+                        }
+                        if copper.shape() != Shape::PssCustom {
+                            copper.custom_anchor_shape = Shape::PssUnknown as i32;
+                        }
+                    }
                     if stack.drill.as_ref().is_some_and(|drill| {
-                        drill.start_layer == kiapi::board::types::BoardLayer::BlUndefined as i32
-                            && drill.end_layer
-                                == kiapi::board::types::BoardLayer::BlUndefined as i32
-                            && drill
-                                .diameter
-                                .as_ref()
-                                .is_none_or(|diameter| diameter.x_nm == 0 && diameter.y_nm == 0)
+                        drill
+                            .diameter
+                            .as_ref()
+                            .is_none_or(|diameter| diameter.x_nm == 0 && diameter.y_nm == 0)
                     }) {
                         stack.drill = None;
                     }
@@ -2012,7 +2144,7 @@ fn normalized_items(
                 let mut field = kiapi::board::types::Field::decode(item.value.as_slice())?;
                 field.id = None;
                 if let Some(text) = field.text.as_mut() {
-                    text.id = None;
+                    forget_board_only_text_state(text);
                 }
                 Ok(field.encode_to_vec())
             } else {
@@ -2022,6 +2154,16 @@ fn normalized_items(
         .collect::<Result<Vec<_>>>()?;
     items.sort();
     Ok(items)
+}
+
+/// Drop what KiCad adds to a text when it reports it: the text's own id, the
+/// footprint it belongs to, and `multiline`, which no footprint file states.
+fn forget_board_only_text_state(text: &mut kiapi::board::types::BoardText) {
+    text.id = None;
+    text.parent = None;
+    if let Some(attributes) = text.text.as_mut().and_then(|text| text.attributes.as_mut()) {
+        attributes.multiline = false;
+    }
 }
 
 fn normalized_graphics(definition: &kiapi::board::types::Footprint) -> Result<Vec<Vec<u8>>> {
@@ -2034,6 +2176,7 @@ fn normalized_graphics(definition: &kiapi::board::types::Footprint) -> Result<Ve
                     kiapi::board::types::BoardGraphicShape::decode(item.value.as_slice()).map(
                         |mut shape| {
                             shape.id = None;
+                            shape.parent = None;
                             shape.net = None;
                             shape.locked = kiapi::common::types::LockedState::LsUnlocked as i32;
                             if let Some(graphic) = shape.shape.as_mut() {
@@ -2082,7 +2225,7 @@ fn normalized_graphics(definition: &kiapi::board::types::Footprint) -> Result<Ve
                 Some(
                     kiapi::board::types::BoardText::decode(item.value.as_slice()).map(
                         |mut text| {
-                            text.id = None;
+                            forget_board_only_text_state(&mut text);
                             text.encode_to_vec()
                         },
                     ),
@@ -2816,13 +2959,26 @@ mod tests {
     fn parser_names_unrepresentable_or_ambiguous_custom_properties() {
         let unsupported = KICAD_LIBRARY_FOOTPRINT.replace(
             "\t(property \"AssemblyVendor\" \"Example Assembly\"\n\t\t(at",
-            "\t(property \"AssemblyVendor\" \"Example Assembly\"\n\t\t(unlocked yes)\n\t\t(at",
+            "\t(property \"AssemblyVendor\" \"Example Assembly\"\n\t\t(render_cache \"x\" 0)\n\t\t(at",
         );
         assert_ne!(unsupported, KICAD_LIBRARY_FOOTPRINT);
         let error = parse_library_footprint("Test:Socket", &unsupported).unwrap_err();
         let message = error.to_string();
         assert!(message.contains("AssemblyVendor"), "{message}");
-        assert!(message.contains("unlocked"), "{message}");
+        assert!(message.contains("render_cache"), "{message}");
+
+        for (clauses, expected) in [
+            ("(unlocked maybe)", "must be yes or no"),
+            ("(unlocked yes) (unlocked no)", "duplicate 'unlocked'"),
+        ] {
+            let malformed = KICAD_LIBRARY_FOOTPRINT.replace(
+                "\t(property \"AssemblyVendor\" \"Example Assembly\"\n",
+                &format!("\t(property \"AssemblyVendor\" \"Example Assembly\"\n\t\t{clauses}\n"),
+            );
+            assert_ne!(malformed, KICAD_LIBRARY_FOOTPRINT);
+            let error = parse_library_footprint("Test:Socket", &malformed).unwrap_err();
+            assert!(error.to_string().contains(expected), "{error:#}");
+        }
 
         let duplicate = KICAD_LIBRARY_FOOTPRINT.replace(
             "\"KiLib_Generator\" \"konnect_test_generator\"",
@@ -2847,7 +3003,7 @@ mod tests {
             let authored = format!("\t(property \"{name}\" \"{value}\"\n\t\t(at");
             let unsupported = KICAD_LIBRARY_FOOTPRINT.replace(
                 &authored,
-                &format!("\t(property \"{name}\" \"{value}\"\n\t\t(unlocked yes)\n\t\t(at"),
+                &format!("\t(property \"{name}\" \"{value}\"\n\t\t(render_cache \"x\" 0)\n\t\t(at"),
             );
             assert_ne!(unsupported, KICAD_LIBRARY_FOOTPRINT);
             match parse_library_footprint("Test:Socket", &unsupported) {
@@ -2855,7 +3011,7 @@ mod tests {
                 Err(error) => {
                     let message = error.to_string();
                     assert!(message.contains(name), "{message}");
-                    assert!(message.contains("unlocked"), "{message}");
+                    assert!(message.contains("render_cache"), "{message}");
                 }
             }
 
@@ -3123,6 +3279,59 @@ mod tests {
         }
     }
 
+    /// A property follows the library the same way user text does. The
+    /// property sits at 15 degrees in the library; on a footprint turned by
+    /// 180 KiCad turns ordinary text back to read upright, and leaves unlocked
+    /// text where it lands.
+    #[test]
+    fn property_orientation_follows_the_library_and_settles() {
+        let nets = BTreeMap::from([("ROW1".to_string(), 11), ("COL1".to_string(), 12)]);
+        for (clause, keep_upright, angle) in [
+            ("", true, 15.0),
+            ("(unlocked no)", true, 15.0),
+            ("(unlocked yes)", false, 195.0),
+        ] {
+            let source = KICAD_LIBRARY_FOOTPRINT.replace(
+                "\t\t(at 0.5 0.75 15)\n",
+                &format!("\t\t(at 0.5 0.75 15)\n\t\t{clause}\n"),
+            );
+            let library = parse_library_footprint("Test:Socket", &source).unwrap();
+            let mut current = current_instance(kiapi::board::types::BoardLayer::BlFCu);
+            current.orientation = Some(kiapi::common::types::Angle {
+                value_degrees: 180.0,
+            });
+            let update = |current: &_| {
+                build_updated_instance(current, &library, &nets, &BTreeSet::new()).unwrap()
+            };
+            let applied = kiapi::board::types::FootprintInstance::decode(
+                update(&current).item.value.as_slice(),
+            )
+            .unwrap();
+            let property = decoded_custom_fields(&applied)
+                .into_iter()
+                .find(|property| property.name == "AssemblyVendor")
+                .unwrap();
+            let attributes = property.text.unwrap().text.unwrap().attributes.unwrap();
+            assert_eq!(attributes.keep_upright, keep_upright, "{clause}");
+            assert_eq!(attributes.angle.unwrap().value_degrees, angle, "{clause}");
+            assert!(update(&applied).changed_domains.is_empty(), "{clause}");
+        }
+    }
+
+    /// KiCad writes `(unlocked yes)` on the Datasheet and Description of the
+    /// footprints it saves. Only their values are refreshed, so the clause
+    /// must not stop the whole footprint.
+    #[test]
+    fn unlocked_datasheet_and_description_do_not_refuse_the_footprint() {
+        let source = LIBRARY_FOOTPRINT.replace(
+            "(at 0 0) (layer \"F.Fab\") (hide yes)",
+            "(at 0 0) (unlocked yes) (layer \"F.Fab\") (hide yes)",
+        );
+        assert_eq!(source.matches("(unlocked yes)").count(), 2);
+        let library = parse_library_footprint("Test:Socket", &source).unwrap();
+        assert_eq!(library.datasheet.as_deref(), Some("new-datasheet.pdf"));
+    }
+
     #[test]
     fn rebuilding_an_applied_instance_is_a_noop_at_every_rotation_and_side() {
         let library = parse_library_footprint("Test:Socket", KICAD_LIBRARY_FOOTPRINT).unwrap();
@@ -3319,7 +3528,7 @@ mod tests {
         let (temp, board, items) = plan_fixture();
         let unsupported = KICAD_LIBRARY_FOOTPRINT.replace(
             "\t(property \"AssemblyVendor\" \"Example Assembly\"\n\t\t(at",
-            "\t(property \"AssemblyVendor\" \"Example Assembly\"\n\t\t(unlocked yes)\n\t\t(at",
+            "\t(property \"AssemblyVendor\" \"Example Assembly\"\n\t\t(render_cache \"x\" 0)\n\t\t(at",
         );
         std::fs::write(
             temp.path().join("Test.pretty/Socket.kicad_mod"),
@@ -3341,7 +3550,7 @@ mod tests {
         assert!(plan.diagnostics.iter().any(|diagnostic| {
             diagnostic.code == "unsupported_library_footprint"
                 && diagnostic.message.contains("AssemblyVendor")
-                && diagnostic.message.contains("unlocked")
+                && diagnostic.message.contains("render_cache")
         }));
     }
 
@@ -3659,6 +3868,25 @@ mod tests {
         commit_actions: Vec<kiapi::common::commands::CommitAction>,
     }
 
+    /// What the mock KiCad does with an accepted request to update items.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Board {
+        /// The items are on the board once the commit is pushed.
+        Stores,
+        /// Every item is refused.
+        Refuses,
+        /// KiCad answers OK, and the board stays as it was.
+        Ignores,
+        /// The artwork is stored, with the footprint moved and its nets gone.
+        Disturbs,
+        /// The footprint is gone after the commit.
+        Loses,
+        /// The board cannot be read after the commit.
+        CannotBeReadBack,
+        /// The answer to the pushed commit cannot be read.
+        GarblesPublishReply,
+    }
+
     struct PlannerMock {
         url: String,
         capture: std::sync::Arc<std::sync::Mutex<MutationCapture>>,
@@ -3683,10 +3911,25 @@ mod tests {
         }
     }
 
+    /// The footprint as sent, but 1 mm to the right and without pad nets.
+    fn disturbed(item: &prost_types::Any) -> prost_types::Any {
+        let mut footprint =
+            kiapi::board::types::FootprintInstance::decode(item.value.as_slice()).unwrap();
+        footprint.position.as_mut().unwrap().x_nm += 1_000_000;
+        for item in &mut footprint.definition.as_mut().unwrap().items {
+            if builders::any_is(item, "kiapi.board.types.Pad") {
+                let mut pad = kiapi::board::types::Pad::decode(item.value.as_slice()).unwrap();
+                pad.net = None;
+                *item = builders::pack_any(&pad, "kiapi.board.types.Pad");
+            }
+        }
+        builders::pack_any(&footprint, "kiapi.board.types.FootprintInstance")
+    }
+
     fn spawn_planner_mock(
         board: &Path,
         footprint: prost_types::Any,
-        fail_update: bool,
+        behaviour: Board,
     ) -> PlannerMock {
         use nng::options::Options;
 
@@ -3705,6 +3948,9 @@ mod tests {
         let capture = std::sync::Arc::new(std::sync::Mutex::new(MutationCapture::default()));
         let captured = capture.clone();
         let thread = std::thread::spawn(move || {
+            let mut on_board = vec![footprint];
+            let mut staged = Vec::new();
+            let mut committed = false;
             while let Ok(message) = socket.recv() {
                 let request = kiapi::common::ApiRequest::decode(message.as_slice()).unwrap();
                 let message = request.message.expect("request message");
@@ -3730,18 +3976,28 @@ mod tests {
                     let items = if command.types
                         == vec![kiapi::common::types::KiCadObjectType::KotPcbFootprint as i32]
                     {
-                        vec![footprint.clone()]
+                        on_board.clone()
                     } else {
                         Vec::new()
                     };
-                    api_reply(builders::pack_any(
-                        &kiapi::common::commands::GetItemsResponse {
-                            header: None,
-                            status: kiapi::common::types::ItemRequestStatus::IrsOk as i32,
-                            items,
-                        },
-                        "kiapi.common.commands.GetItemsResponse",
-                    ))
+                    if committed && behaviour == Board::CannotBeReadBack {
+                        kiapi::common::ApiResponse {
+                            status: Some(kiapi::common::ApiResponseStatus {
+                                status: kiapi::common::ApiStatusCode::AsBadRequest as i32,
+                                error_message: "mock read failure".to_string(),
+                            }),
+                            ..api_ok()
+                        }
+                    } else {
+                        api_reply(builders::pack_any(
+                            &kiapi::common::commands::GetItemsResponse {
+                                header: None,
+                                status: kiapi::common::types::ItemRequestStatus::IrsOk as i32,
+                                items,
+                            },
+                            "kiapi.common.commands.GetItemsResponse",
+                        ))
+                    }
                 } else if message.type_url.ends_with("GetNets") {
                     api_reply(builders::pack_any(
                         &kiapi::board::commands::NetsResponse {
@@ -3768,6 +4024,8 @@ mod tests {
                         .unwrap()
                         .update_batches
                         .push(update.items.len());
+                    let fail_update = behaviour == Board::Refuses;
+                    staged = update.items.clone();
                     let updated_items = update
                         .items
                         .into_iter()
@@ -3799,6 +4057,21 @@ mod tests {
                     let end = kiapi::common::commands::EndCommit::decode(message.value.as_slice())
                         .unwrap();
                     captured.lock().unwrap().commit_actions.push(end.action());
+                    if end.action() == kiapi::common::commands::CommitAction::CmaCommit {
+                        committed = true;
+                        match behaviour {
+                            Board::Ignores => {}
+                            Board::Loses => on_board.clear(),
+                            Board::Disturbs => {
+                                on_board = staged.iter().map(disturbed).collect();
+                            }
+                            _ => on_board = std::mem::take(&mut staged),
+                        }
+                        if behaviour == Board::GarblesPublishReply {
+                            socket.send(nng::Message::from(&[0xff_u8][..])).unwrap();
+                            continue;
+                        }
+                    }
                     api_reply(builders::pack_any(
                         &kiapi::common::commands::EndCommitResponse {},
                         "kiapi.common.commands.EndCommitResponse",
@@ -3822,7 +4095,7 @@ mod tests {
     #[tokio::test]
     async fn dry_run_and_stale_revision_never_open_a_commit_or_send_updates() {
         let (_temp, board, items) = plan_fixture();
-        let mock = spawn_planner_mock(&board, items[2].clone(), false);
+        let mock = spawn_planner_mock(&board, items[2].clone(), Board::Stores);
         let context = test_context(&mock.url);
 
         let dry_run =
@@ -3854,7 +4127,7 @@ mod tests {
     #[tokio::test]
     async fn apply_sends_one_batch_in_one_commit() {
         let (_temp, board, items) = plan_fixture();
-        let mock = spawn_planner_mock(&board, items[2].clone(), false);
+        let mock = spawn_planner_mock(&board, items[2].clone(), Board::Stores);
         let context = test_context(&mock.url);
         let dry_run =
             handle_update_footprints_from_library(&serde_json::json!({ "board": board }), &context)
@@ -3888,10 +4161,136 @@ mod tests {
         );
     }
 
+    /// KiCad fills in more than it is sent: the parent of every child, a
+    /// drill of size zero, corner ratios of plain pads, `multiline` on text. Its own
+    /// captures, held against the footprints in its own board files, must come
+    /// out equal, or every refresh would read back as changed.
+    #[test]
+    fn a_footprint_as_kicad_reports_it_matches_its_own_source() {
+        let captures: [(&[u8], &str); 2] = [
+            (
+                include_bytes!("../../tests/fixtures/board_only_shared_reference.ipc.bin"),
+                include_str!(
+                    "../../../konnect-ipc/tests/fixtures/board_only_shared_reference.kicad_pcb"
+                ),
+            ),
+            (
+                include_bytes!("../../tests/fixtures/issue_474_r1.ipc.bin"),
+                include_str!("../../tests/fixtures/specctra_two_resistors.kicad_pcb"),
+            ),
+        ];
+        for (capture, board) in captures {
+            let placed = kiapi::board::types::FootprintInstance::decode(capture).unwrap();
+            let kiid = &placed.id.as_ref().unwrap().value;
+            let block = board
+                .split("\n\t(footprint ")
+                .find(|block| block.contains(kiid.as_str()))
+                .and_then(|block| block.split("\n\t)").next())
+                .unwrap();
+            // What a board adds to a library footprint.
+            let library = block
+                .lines()
+                .filter(|line| {
+                    !["\t\t(uuid ", "\t\t(at ", "\t\t\t(net "]
+                        .iter()
+                        .any(|placement| line.starts_with(placement))
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            let id = placed.definition.as_ref().unwrap().id.as_ref().unwrap();
+            let library = parse_library_footprint(
+                &format!("{}:{}", id.library_nickname, id.entry_name),
+                &format!("(footprint {library}\n)"),
+            )
+            .unwrap();
+
+            let update =
+                build_updated_instance(&placed, &library, &BTreeMap::new(), &BTreeSet::new())
+                    .unwrap();
+
+            assert_eq!(update.changed_domains, BTreeSet::new(), "{kiid}");
+            let on_board = builders::pack_any(&placed, "kiapi.board.types.FootprintInstance");
+            assert_eq!(
+                differences_from_sent(&[update.item], &[on_board]).unwrap(),
+                [],
+                "{kiid}"
+            );
+        }
+    }
+
+    /// Plan, then apply the plan, on a board that behaves as told.
+    async fn apply_on(behaviour: Board) -> serde_json::Value {
+        let (_temp, board, items) = plan_fixture();
+        let mock = spawn_planner_mock(&board, items[2].clone(), behaviour);
+        let context = test_context(&mock.url);
+        let dry_run =
+            handle_update_footprints_from_library(&serde_json::json!({ "board": board }), &context)
+                .await
+                .unwrap();
+        let applied = handle_update_footprints_from_library(
+            &serde_json::json!({
+                "board": board,
+                "dry_run": false,
+                "expected_plan_revision": result_json(&dry_run)["plan_revision"]
+            }),
+            &context,
+        )
+        .await
+        .unwrap();
+        let mut response = result_json(&applied);
+        response["is_error"] = applied.is_error.into();
+        response
+    }
+
+    #[tokio::test]
+    async fn a_refresh_the_board_did_not_keep_is_not_reported_as_applied() {
+        for (behaviour, code, expected) in [
+            (Board::Ignores, "board_readback_differs", "graphics"),
+            (
+                Board::Disturbs,
+                "board_readback_differs",
+                "pad_nets, position",
+            ),
+            (
+                Board::Loses,
+                "board_readback_differs",
+                "no longer on the board",
+            ),
+            (
+                Board::CannotBeReadBack,
+                "board_readback_failed",
+                "mock read failure",
+            ),
+        ] {
+            let response = apply_on(behaviour).await;
+            assert_eq!(response["status"], "uncertain", "{response:#}");
+            assert_eq!(response["coverage"]["changed"]["planned"], 1);
+            assert_eq!(
+                response["coverage"]["changed"]["applied"], 0,
+                "{response:#}"
+            );
+            assert_eq!(response["diagnostics"][0]["code"], code, "{response:#}");
+            let message = response["diagnostics"][0]["message"].as_str().unwrap();
+            assert!(message.contains(expected), "{message}");
+            assert!(response["undo"].is_string(), "KiCad accepted the commit");
+        }
+    }
+
+    /// `conflict` promises that nothing was changed, which nobody knows here.
+    #[tokio::test]
+    async fn an_unreadable_publish_reply_is_not_reported_as_a_conflict() {
+        let response = apply_on(Board::GarblesPublishReply).await;
+        assert_eq!(response["is_error"], true, "{response:#}");
+        assert_eq!(
+            response["error"]["kind"], "ipc_outcome_unknown",
+            "{response:#}"
+        );
+    }
+
     #[tokio::test]
     async fn failed_update_drops_the_single_commit() {
         let (_temp, board, items) = plan_fixture();
-        let mock = spawn_planner_mock(&board, items[2].clone(), true);
+        let mock = spawn_planner_mock(&board, items[2].clone(), Board::Refuses);
         let context = test_context(&mock.url);
         let dry_run =
             handle_update_footprints_from_library(&serde_json::json!({ "board": board }), &context)

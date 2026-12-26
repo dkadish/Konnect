@@ -61,6 +61,9 @@ update_footprints_from_library(
 - Keep the requested board open in live KiCad; there is no closed-board file
   fallback.
 - One successful apply is one KiCad undo entry.
+- `applied` means that the board was read back and matches. `uncertain` means that
+  KiCad accepted the update but it could not be confirmed: read `diagnostics` and
+  inspect the named footprints before repeating it.
 - A stale plan, unresolved library, removed connected pad, or unsupported
   library content returns a non-mutating conflict for the whole selection.
 
