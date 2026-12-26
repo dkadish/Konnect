@@ -15,6 +15,15 @@ If an edit cannot be expressed on the existing text, such as one that reorders
 items, the whole file is still written from the model, with its line endings kept
 and a message on stderr.
 
+## Unreleased: private fields are read by their own name (patch release)
+
+KiCad writes a field marked private as `(property private "Name" "Value" …)`.
+Konnect read such a field as one called `private` whose value was its name, lost
+the real value when it rewrote the symbol, and refused every edit of a component
+with two of them. The field is now reported and edited under its own name, and
+keeps its private mark. Setting it with `fields` or `add_component_annotation`
+updates it instead of adding a second field with the same name.
+
 ## Unreleased: omitted rectangular symbol pin coordinates are distributed (patch release)
 
 `create_symbol` no longer places every coordinate-less rectangular-unit pin at

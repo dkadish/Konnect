@@ -241,7 +241,7 @@ impl SchematicCommand {
                     .ok()
                     .is_some_and(|property| {
                         property.head() == Some("property")
-                            && property.get(1).and_then(SexpNode::as_str) == Some(property_name)
+                            && property.property_entry().map(|entry| entry.0) == Some(property_name)
                     })
             })
             .ok_or_else(|| {
@@ -1422,6 +1422,23 @@ mod tests {
             std::fs::read_to_string(path.path()).expect("read restored source"),
             source
         );
+    }
+
+    #[test]
+    fn property_command_finds_a_private_field_by_its_name() {
+        let source = "(kicad_sch\n\t(symbol\n\t\t(lib_id \"Device:R\")\n\t\t(property private \"Note\" \"old\" (at 1 2 0))\n\t\t(property \"private\" \"kept\" (at 1 3 0))\n\t\t(uuid \"symbol-a\"))\n)";
+        let edited = |name: &str| {
+            let id = ItemId::new("symbol-a").expect("valid ID");
+            let command = SchematicCommand::set_property(source, id, name, "new", "Edit field")
+                .expect("property command prepares");
+            let path = tempfile::NamedTempFile::new().expect("temporary file");
+            std::fs::write(path.path(), source).expect("write fixture");
+            commit_command(path.path(), &command).expect("property edit commits");
+            std::fs::read_to_string(path.path()).expect("read edited source")
+        };
+        assert_eq!(edited("Note"), source.replace("\"old\"", "\"new\""));
+        // A field that is merely named "private" is quoted, and not marked.
+        assert_eq!(edited("private"), source.replace("\"kept\"", "\"new\""));
     }
 
     #[test]

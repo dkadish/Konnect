@@ -73,6 +73,8 @@ impl At {
 pub struct Property {
     pub name: String,
     pub value: String,
+    /// KiCad's "private" mark, written unquoted before the name.
+    pub private: bool,
     /// Trailing sub-nodes after name+value (at, effects, show_pin_number, …).
     pub sub_nodes: Vec<SexpNode>,
 }
@@ -82,12 +84,15 @@ impl Property {
         Property {
             name: name.into(),
             value: value.into(),
+            private: false,
             sub_nodes: vec![],
         }
     }
 
     pub fn from_sexp(node: &SexpNode) -> Option<Self> {
         let args = node.args();
+        let private = matches!(args.first()?, SexpNode::Atom(mark) if mark == "private");
+        let args = if private { &args[1..] } else { args };
         let name = args.first()?.text()?.to_owned();
         let value = args.get(1)?.text()?.to_owned();
         let sub_nodes = args
@@ -99,16 +104,18 @@ impl Property {
         Some(Property {
             name,
             value,
+            private,
             sub_nodes,
         })
     }
 
     pub fn to_sexp(&self) -> SexpNode {
-        let mut children = vec![
-            atom("property"),
-            qstr(self.name.clone()),
-            qstr(self.value.clone()),
-        ];
+        let mut children = vec![atom("property")];
+        if self.private {
+            children.push(atom("private"));
+        }
+        children.push(qstr(self.name.clone()));
+        children.push(qstr(self.value.clone()));
         children.extend(self.sub_nodes.iter().cloned());
         SexpNode::List(children)
     }

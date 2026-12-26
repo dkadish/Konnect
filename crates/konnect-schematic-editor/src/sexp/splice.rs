@@ -181,15 +181,17 @@ fn keyed(node: &SexpNode) -> Vec<(Key<'_>, usize)> {
 }
 
 /// What names a node to a reader: its UUID, else the quoted name of a node
-/// that has one (`(property "Value" …)`, `(symbol "Device:R" …)`,
+/// that has one (`(property "Value" …)`, `(property private "Note" …)`, `(symbol "Device:R" …)`,
 /// `(path "/…" …)`). A plain `(reference "R1")` has only a value.
 fn identity(node: &SexpNode) -> &str {
     if let Some(uuid) = node.get_value("uuid").filter(|uuid| !uuid.is_empty()) {
         return uuid;
     }
     if node.tag() == Some("property") || node.args().iter().any(SexpNode::is_list) {
-        if let Some(SexpNode::Str(name)) = node.args().first() {
-            return name;
+        match node.args() {
+            [SexpNode::Str(name), ..] => return name,
+            [SexpNode::Atom(mark), SexpNode::Str(name), ..] if mark == "private" => return name,
+            _ => {}
         }
     }
     ""
