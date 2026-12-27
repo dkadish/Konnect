@@ -1,0 +1,107 @@
+(footprint "PadShapes"
+	(version 20260206)
+	(generator "pcbnew")
+	(generator_version "10.0")
+	(layer "F.Cu")
+	(descr "Test pads (not a \"real\" part)")
+	(tags "test")
+	(property "Reference" "REF**"
+		(at 0 -3 0)
+		(layer "F.SilkS")
+		(uuid "00000000-0000-4000-8000-000000000101")
+		(effects
+			(font
+				(size 1 1)
+				(thickness 0.15)
+			)
+		)
+	)
+	(property "Value" "PadShapes"
+		(at 0 3 0)
+		(layer "F.Fab")
+		(uuid "00000000-0000-4000-8000-000000000102")
+		(effects
+			(font
+				(size 1 1)
+				(thickness 0.15)
+			)
+		)
+	)
+	(property "Datasheet" ""
+		(at 0 0 0)
+		(layer "F.Fab")
+		(hide yes)
+		(uuid "28241eb0-e554-43ab-a610-0c98f3ad5e1e")
+		(effects
+			(font
+				(size 1.27 1.27)
+			)
+		)
+	)
+	(property "Description" ""
+		(at 0 0 0)
+		(layer "F.Fab")
+		(hide yes)
+		(uuid "53da553c-06b5-47ac-b50d-d3278b294e55")
+		(effects
+			(font
+				(size 1.27 1.27)
+			)
+		)
+	)
+	(attr smd)
+	(duplicate_pad_numbers_are_jumpers no)
+	(fp_line
+		(start -2.5 -2)
+		(end 2.5 -2)
+		(stroke
+			(width 0.1)
+			(type solid)
+		)
+		(layer "F.Fab")
+		(uuid "00000000-0000-4000-8000-000000000103")
+	)
+	(pad "1" smd roundrect
+		(at -1.5 -1)
+		(size 1.2 0.6)
+		(layers "F.Cu" "F.Mask" "F.Paste")
+		(roundrect_rratio 0)
+		(chamfer_ratio 0.25)
+		(chamfer top_left)
+		(solder_mask_margin 0.05)
+		(uuid "00000000-0000-4000-8000-000000000001")
+	)
+	(pad "2" smd roundrect
+		(at -1.5 1)
+		(size 1.2 0.6)
+		(layers "F.Cu" "F.Mask" "F.Paste")
+		(roundrect_rratio 0.25)
+		(thermal_bridge_angle 45)
+		(uuid "00000000-0000-4000-8000-000000000002")
+	)
+	(pad "3" smd rect
+		(at 1.5 1 90)
+		(size 0.6 1.2)
+		(layers "F.Cu" "F.Mask" "F.Paste")
+		(solder_paste_margin -0.05)
+		(uuid "00000000-0000-4000-8000-000000000003")
+	)
+	(pad "4" thru_hole roundrect
+		(at 1.5 -1)
+		(size 1.2 1.2)
+		(drill 0.6)
+		(layers "*.Cu" "*.Mask")
+		(remove_unused_layers no)
+		(roundrect_rratio 0)
+		(chamfer_ratio 0.2)
+		(chamfer top_right bottom_right)
+		(uuid "00000000-0000-4000-8000-000000000004")
+	)
+	(pad "5" smd rect
+		(at 0 0)
+		(size 0.6 0.6)
+		(layers "F.Cu" "F.Mask" "F.Paste")
+		(uuid "00000000-0000-4000-8000-000000000005")
+	)
+	(embedded_fonts no)
+)

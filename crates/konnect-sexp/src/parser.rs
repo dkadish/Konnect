@@ -72,6 +72,16 @@ impl SexpNode {
         self.get(n)?.as_str()?.parse().ok()
     }
 
+    /// Name and value of a `(property "Name" "Value" …)` node. KiCad writes a
+    /// private field with an unquoted `private` before its name.
+    pub fn property_entry(&self) -> Option<(&str, &str)> {
+        let first = match self.get(1)? {
+            SexpNode::Atom(mark) if mark == "private" => 2,
+            _ => 1,
+        };
+        Some((self.get(first)?.as_str()?, self.get(first + 1)?.as_str()?))
+    }
+
     /// Convenience: find a child by tag and return its 1st data child as str.
     pub fn find_str(&self, tag: &str) -> Option<&str> {
         self.find(tag)?.get(1)?.as_str()

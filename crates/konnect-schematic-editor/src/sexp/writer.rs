@@ -22,6 +22,14 @@ pub fn write_with_indent(node: &SexpNode, indent: &str) -> String {
     buf
 }
 
+/// One node as it reads `depth` levels into a file, without the indentation
+/// of its first line or a trailing newline.
+pub(crate) fn write_at_depth(node: &SexpNode, depth: usize, indent: &str) -> String {
+    let mut buf = String::new();
+    write_node(node, &mut buf, depth, indent);
+    buf
+}
+
 /// The indentation unit a KiCAD file already uses, from its first indented
 /// line: a tab, or the run of spaces that opens it. Falls back to KiCAD's own
 /// tab for a file with nothing to learn from.
@@ -86,6 +94,12 @@ fn write_node(node: &SexpNode, buf: &mut String, depth: usize, indent: &str) {
                 for (i, child) in children.iter().enumerate() {
                     if i == 0 {
                         write_node(child, buf, depth + 1, indent);
+                    } else if is_xy(child)
+                        && is_xy(&children[i - 1])
+                        && column(buf) < XY_COLUMN_LIMIT
+                    {
+                        buf.push(' ');
+                        write_node(child, buf, depth + 1, indent);
                     } else if child.is_list() {
                         buf.push('\n');
                         write_indent(buf, depth + 1, indent);
@@ -114,6 +128,19 @@ fn write_node(node: &SexpNode, buf: &mut String, depth: usize, indent: &str) {
             buf.push(')');
         }
     }
+}
+
+/// KiCad keeps consecutive `(xy …)` points on one line until it reaches this
+/// column (`xySpecialCaseColumnLimit` in its `Prettify`).
+const XY_COLUMN_LIMIT: usize = 99;
+
+fn is_xy(node: &SexpNode) -> bool {
+    node.tag() == Some("xy")
+}
+
+/// Characters written since the last line break.
+fn column(buf: &str) -> usize {
+    buf.len() - buf.rfind('\n').map_or(0, |newline| newline + 1)
 }
 
 fn write_indent(buf: &mut String, depth: usize, indent: &str) {

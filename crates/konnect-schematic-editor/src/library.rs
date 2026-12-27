@@ -7,6 +7,7 @@
 //! (`Device.kicad_symdir/R.kicad_sym`) or a single-file `Device.kicad_sym`.
 
 use crate::sexp::{parser, SexpNode};
+use crate::types::Property;
 use crate::Schematic;
 use std::path::{Path, PathBuf};
 
@@ -161,8 +162,8 @@ fn merge_parent_into_child(
     let child_props: std::collections::HashSet<String> = child
         .find_all("property")
         .iter()
-        .filter_map(|p| p.value())
-        .map(String::from)
+        .filter_map(|p| Property::from_sexp(p))
+        .map(|p| p.name)
         .collect();
 
     let mut inherited: Vec<SexpNode> = Vec::new();
@@ -186,8 +187,10 @@ fn merge_parent_into_child(
                 inherited.push(cloned);
             }
             Some("property") => {
-                let Some(key) = item.value() else { continue };
-                if !child_props.contains(key) {
+                let Some(property) = Property::from_sexp(item) else {
+                    continue;
+                };
+                if !child_props.contains(&property.name) {
                     inherited.push(item.clone());
                 }
             }
@@ -734,12 +737,12 @@ mod suggestion_tests {
         std::fs::create_dir_all(&symdir).unwrap();
         std::fs::write(
             symdir.join("LM2904.kicad_sym"),
-            "(kicad_symbol_lib\n\t(version 20241209)\n\t(generator \"test\")\n\t(symbol \"LM2904\"\n\t\t(pin_names (offset 0.127))\n\t\t(in_bom yes)\n\t\t(property \"Reference\" \"U\" (at 0 0 0))\n\t\t(property \"Value\" \"LM2904\" (at 0 0 0))\n\t\t(property \"Footprint\" \"Package_DIP:DIP-8_W7.62mm\" (at 0 0 0))\n\t\t(property \"Datasheet\" \"lm2904.pdf\" (at 0 0 0))\n\t\t(symbol \"LM2904_1_1\"\n\t\t\t(pin output line (at 7.62 0 180) (length 2.54)\n\t\t\t\t(name \"~\" (effects (font (size 1.27 1.27))))\n\t\t\t\t(number \"1\" (effects (font (size 1.27 1.27))))\n\t\t\t)\n\t\t)\n\t\t(symbol \"LM2904_2_1\"\n\t\t\t(pin output line (at 7.62 0 180) (length 2.54)\n\t\t\t\t(name \"~\" (effects (font (size 1.27 1.27))))\n\t\t\t\t(number \"7\" (effects (font (size 1.27 1.27))))\n\t\t\t)\n\t\t)\n\t)\n)\n",
+            "(kicad_symbol_lib\n\t(version 20241209)\n\t(generator \"test\")\n\t(symbol \"LM2904\"\n\t\t(pin_names (offset 0.127))\n\t\t(in_bom yes)\n\t\t(property \"Reference\" \"U\" (at 0 0 0))\n\t\t(property \"Value\" \"LM2904\" (at 0 0 0))\n\t\t(property \"Footprint\" \"Package_DIP:DIP-8_W7.62mm\" (at 0 0 0))\n\t\t(property \"Datasheet\" \"lm2904.pdf\" (at 0 0 0))\n\t\t(property private \"Parent note\" \"from parent\" (at 0 0 0))\n\t\t(symbol \"LM2904_1_1\"\n\t\t\t(pin output line (at 7.62 0 180) (length 2.54)\n\t\t\t\t(name \"~\" (effects (font (size 1.27 1.27))))\n\t\t\t\t(number \"1\" (effects (font (size 1.27 1.27))))\n\t\t\t)\n\t\t)\n\t\t(symbol \"LM2904_2_1\"\n\t\t\t(pin output line (at 7.62 0 180) (length 2.54)\n\t\t\t\t(name \"~\" (effects (font (size 1.27 1.27))))\n\t\t\t\t(number \"7\" (effects (font (size 1.27 1.27))))\n\t\t\t)\n\t\t)\n\t)\n)\n",
         )
         .unwrap();
         std::fs::write(
             symdir.join("NE5532.kicad_sym"),
-            "(kicad_symbol_lib\n\t(version 20241209)\n\t(generator \"test\")\n\t(symbol \"NE5532\"\n\t\t(extends \"LM2904\")\n\t\t(property \"Reference\" \"U\" (at 0 0 0))\n\t\t(property \"Value\" \"NE5532\" (at 0 0 0))\n\t)\n)\n",
+            "(kicad_symbol_lib\n\t(version 20241209)\n\t(generator \"test\")\n\t(symbol \"NE5532\"\n\t\t(extends \"LM2904\")\n\t\t(property \"Reference\" \"U\" (at 0 0 0))\n\t\t(property \"Value\" \"NE5532\" (at 0 0 0))\n\t\t(property private \"Child note\" \"from child\" (at 0 0 0))\n\t)\n)\n",
         )
         .unwrap();
         // Explicit source, not KICAD10_SYMBOL_DIR: env vars are process-wide
@@ -783,6 +786,12 @@ mod suggestion_tests {
             out.contains("lm2904.pdf"),
             "properties the child lacks are inherited:\n{out}"
         );
+        for field in [
+            r#"(property private "Parent note" "from parent""#,
+            r#"(property private "Child note" "from child""#,
+        ] {
+            assert!(out.contains(field), "{field}:\n{out}");
+        }
         let metadata = symbol_metadata(&sch, "Amp:NE5532");
         assert_eq!(metadata.value, "NE5532", "the child's own Value wins");
         assert_eq!(

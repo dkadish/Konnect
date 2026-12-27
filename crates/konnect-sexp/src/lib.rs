@@ -19,8 +19,9 @@ pub use geometry::{transform_direction, transform_pin, PinTransform};
 pub use parser::{parse_sexp, SexpNode};
 pub use transaction::{
     abandon_file_transaction, commit_file_transaction, inspect_file_transactions,
-    recover_file_transaction, recover_file_transactions, AbandonedTransaction, FileTransition,
-    RecoveryOutcome, TransactionCommit, TransactionStatus, TransactionTargetState,
+    recover_file_transaction, recover_file_transactions, roll_back_file_transaction,
+    try_commit_file_transaction, AbandonedTransaction, FileTransition, RecoveryOutcome,
+    TransactionCommit, TransactionFailure, TransactionStatus, TransactionTargetState,
     TransactionTargetStatus,
 };
 pub use writer::{
