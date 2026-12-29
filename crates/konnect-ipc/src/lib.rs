@@ -9,10 +9,13 @@ pub mod transform;
 pub mod types;
 
 pub use client::{
-    is_transport_unreachable, unreachable_reason, ApiStatusError, BoardTargetError,
+    is_transport_unreachable, unreachable_reason, ApiStatusError, BoardProbe, BoardTargetError,
     IpcDocumentObservationError, IpcFailure, KiCadIpcClient, PingOutcome, TransportUnreachable,
     UnreachableReason,
 };
 pub use endpoint::redact_endpoint;
-pub use socket::{candidate_socket_paths, detect_ipc_address};
+pub use socket::{
+    candidate_socket_paths, detect_ipc_address, detect_ipc_addresses, ipc_address_owner_exited,
+    ipc_addresses_of_process,
+};
 pub use types::*;

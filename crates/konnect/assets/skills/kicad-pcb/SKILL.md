@@ -88,7 +88,10 @@ Always call `get_active_toolsets()` first to see what is already loaded.
 
 ## Layout Order
 
-Follow this sequence for a clean PCB workflow:
+Follow this sequence for a clean PCB workflow. Live board tools need the board open
+in KiCad's PCB editor: `launch_kicad_ui(board=...)` (`verification` toolset) opens it
+and returns once that board answers. `board_ready` must be true; `ipc_ready` alone may
+be only the project manager.
 
 1. **Board outline** — `set_board_size` or draw Edge.Cuts geometry. Both outline tools
    append, so resize with `delete_graphics(layer='Edge.Cuts')` first — a second call
@@ -118,7 +121,7 @@ Follow this sequence for a clean PCB workflow:
 5. **Route traces** — connect all nets
 6. **Copper pour** — add ground/power zones last
 7. **DRC** — run design rule check
-8. **Save** — `save_project`
+8. **Save** — `save_project` (pass `board` when `launch_kicad_ui` opened it)
 
 Do NOT add copper pours before routing is complete — they interfere with interactive routing.
 
@@ -146,7 +149,7 @@ Do NOT add copper pours before routing is complete — they interfere with inter
 | `move_component`          | Relocate a footprint via IPC or safe file fallback |
 | `rotate_component`        | Rotate a footprint via IPC or safe file fallback |
 | `flip_component`          | Set F.Cu/B.Cu via native IPC (KiCad 10.0.6+) or safe file fallback |
-| `set_placed_footprint_models` | Inspect or edit exact indexed 3D-model entries on a live placed footprint |
+| `set_placed_footprint_models` | Inspect or edit exact indexed 3D-model entries on a live placed footprint; its replace_paths mode repaths many footprints at once (dry run first) |
 | `align_components`        | Align multiple components (top/bottom/left/right/center) |
 | `place_component_array`   | Grid placement for repeated elements        |
 

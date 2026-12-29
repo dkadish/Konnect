@@ -41,6 +41,20 @@ unlocked on the board. It now follows the library, also in `place_component` and
 therefore show one more graphics change for such footprints. Unlocked text also
 keeps its exact angle rather than being turned to read upright.
 
+## Unreleased: `set_placed_footprint_models` changes many model paths at once (minor release)
+
+Mode `replace_paths` replaces a path prefix (`path_prefix`) or a list of exact
+paths (`path_replacements`) on every placed footprint, or on those named in
+`references`. The default `dry_run: true` lists each change and returns a
+`plan_revision`; applying needs `dry_run: false` and that value as
+`expected_plan_revision`. All changes go to KiCad in one update and one undo
+step, only the path of each model changes, and a board whose affected 3D models
+changed after the dry run is refused with `stale_target`.
+
+`reference` is no longer required by the schema, because the new mode does not
+take it. The other modes still refuse a call without it, now with
+`invalid_argument` from the handler. Their arguments and results are unchanged.
+
 ## Unreleased: library registration tools move to `library_tables` (minor release)
 
 `register_symbol_library`, `register_footprint_library`, `list_symbol_libraries`
@@ -266,6 +280,48 @@ coordinate outward to meet the body; use the returned resolved pin coordinates
 for wiring. Custom `graphics` still require explicit coordinates and glyphs
 that fit retain their established layout. Tool schemas and response shapes are
 unchanged; this does not infer electrical pin roles or redesign a supplied layout.
+
+## Unreleased: `launch_kicad_ui` opens a board, and says whether one is ready (minor release)
+
+`launch_kicad_ui` accepts `board`, the path of a `.kicad_pcb` file. It opens
+that board in KiCad's standalone PCB editor and returns success only once an
+editor names that exact board as open (`board_ready: true`). Running out of
+`timeout_seconds`, or an editor that exits first, is an `editor_unavailable`
+error. Nothing is launched when a reachable KiCad already holds the board
+(`already_open: true`), when an editor started by an earlier call is still
+coming up, or when the board's lock file exists while KiCad is running.
+`board` and `project` cannot be combined.
+
+An editor started beside a running project manager serves its own IPC endpoint
+(`api-<pid>.sock`). Konnect finds it, and every tool that takes that board's
+path then uses it for as long as that editor runs. Other boards, and tools that
+take no board path, keep using the configured endpoint. `save_project` gained an
+optional `board` so that such a board can be saved.
+
+Without `board`, the response gains `board_ready`. `ipc_ready: true` only ever
+meant that some KiCad window answered; with the project manager alone it now
+comes with `board_ready: false` and a `note`. Existing fields are unchanged.
+
+## Unreleased: `launch_kicad_ui` reports a KiCad that exits during startup (patch release)
+
+`launch_kicad_ui` used to return `launched: true` as soon as the KiCad process
+spawned, even when KiCad exited straight away, as it does on Linux with no
+`DISPLAY` or `WAYLAND_DISPLAY`. With `wait_ready: true` the call then waited
+out `timeout_seconds` and returned `ipc_ready: false`, which read as "retry".
+
+Now an exit before KiCad is up is an error whose message gives the exit status
+and the last 20 lines of KiCad's stderr, each cut to 500 characters, the same
+way `open_schematic_viewer` reports one. With `wait_ready: true` the wait ends
+as soon as KiCad exits, even while a ping is waiting for an answer, rather than
+at the timeout. With `wait_ready: false` KiCad is watched for one second,
+so a successful call now takes about one second longer. Successful responses
+are unchanged.
+
+KiCad no longer inherits the server's stdin and stdout, which carry the stdio
+transport's JSON-RPC stream. Both are `/dev/null` (`NUL` on Windows). KiCad's
+stderr goes to an unnamed temporary file rather than a pipe, so that a KiCad
+with unsaved work outlives the server; it no longer appears in the server log
+(#764).
 
 ## Unreleased: `list_schematic_labels` reports each label's `uuid` (patch release)
 
