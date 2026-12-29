@@ -1196,6 +1196,7 @@ fn validate_user_text(text: &konnect_sexp::SexpNode) -> Result<()> {
     let mut saw_at = false;
     let mut saw_layer = false;
     let mut saw_effects = false;
+    let mut saw_unlocked = false;
     let mut identifier = None;
     for clause in text.children().unwrap_or_default().iter().skip(3) {
         let tag = clause
@@ -1248,6 +1249,21 @@ fn validate_user_text(text: &konnect_sexp::SexpNode) -> Result<()> {
                         .is_none_or(str::is_empty)
                 {
                     bail!("fp_text user '{tag}' must contain exactly one identifier");
+                }
+            }
+            // Carried as the inverse of IPC's `TextAttributes.keep_upright`.
+            "unlocked" => {
+                if saw_unlocked {
+                    bail!("fp_text user contains duplicate 'unlocked' clauses");
+                }
+                saw_unlocked = true;
+                if clause.children().map_or(0, |children| children.len()) != 2
+                    || !matches!(
+                        clause.get(1).and_then(konnect_sexp::SexpNode::as_str),
+                        Some("yes" | "no")
+                    )
+                {
+                    bail!("fp_text user 'unlocked' must be yes or no");
                 }
             }
             "effects" => {
@@ -1846,6 +1862,7 @@ fn mirror_graphic(
             layer,
             size,
             stroke_width_mm,
+            keep_upright,
         } => Graphic::Text {
             text: text.clone(),
             position: point(*position),
@@ -1853,6 +1870,7 @@ fn mirror_graphic(
             layer: flip_layer_name(layer)?,
             size: *size,
             stroke_width_mm: *stroke_width_mm,
+            keep_upright: *keep_upright,
         },
     })
 }
@@ -2192,6 +2210,7 @@ mod tests {
                     layer,
                     size,
                     stroke_width_mm,
+                    ..
                 } if text == "${REFERENCE}"
                     && *position == (0.0, 1.5)
                     && *rotation == 0.0
@@ -2958,8 +2977,13 @@ mod tests {
         for (from, to, expected) in [
             (
                 "(at 0 1.5 0) (layer \"F.Fab\")",
-                "(at 0 1.5 0) (unlocked yes) (layer \"F.Fab\")",
-                "unlocked",
+                "(at 0 1.5 0) (unlocked maybe) (layer \"F.Fab\")",
+                "'unlocked' must be yes or no",
+            ),
+            (
+                "(at 0 1.5 0) (layer \"F.Fab\")",
+                "(at 0 1.5 0) (unlocked yes) (unlocked yes) (layer \"F.Fab\")",
+                "duplicate 'unlocked'",
             ),
             (
                 "(effects (font (size 0.8 0.8) (thickness 0.11)))",
@@ -2995,6 +3019,107 @@ mod tests {
             let unsupported = LIBRARY_FOOTPRINT.replacen(from, to, 1);
             let error = parse_library_footprint("Test:Socket", &unsupported).unwrap_err();
             assert!(error.to_string().contains(expected), "{error:#}");
+        }
+    }
+
+    fn user_text_attributes(
+        instance: &kiapi::board::types::FootprintInstance,
+    ) -> kiapi::common::types::TextAttributes {
+        let items = &instance.definition.as_ref().unwrap().items;
+        let text = items
+            .iter()
+            .find(|item| builders::any_is(item, "kiapi.board.types.BoardText"))
+            .expect("the footprint has a user text");
+        kiapi::board::types::BoardText::decode(text.value.as_slice())
+            .unwrap()
+            .text
+            .unwrap()
+            .attributes
+            .unwrap()
+    }
+
+    /// What `unlocked` means over IPC, in KiCad 10's own words. The capture is
+    /// a mounting hole of `live_ipc.kicad_pcb`. In that file only the holes'
+    /// Datasheet and Description carry `(unlocked yes)`, and only those two
+    /// came back without `keep_upright`.
+    #[test]
+    fn kicad_reports_unlocked_text_as_not_kept_upright() {
+        let instance = kiapi::board::types::FootprintInstance::decode(
+            include_bytes!("../../tests/fixtures/board_only_footprint.ipc.bin").as_slice(),
+        )
+        .unwrap();
+        let kept_upright = |field: &Option<kiapi::board::types::Field>| {
+            let text = field.as_ref().unwrap().text.as_ref().unwrap();
+            let attributes = text.text.as_ref().unwrap().attributes.as_ref().unwrap();
+            attributes.keep_upright
+        };
+        assert!(kept_upright(&instance.reference_field));
+        assert!(kept_upright(&instance.value_field));
+        assert!(!kept_upright(&instance.datasheet_field));
+        assert!(!kept_upright(&instance.description_field));
+
+        let board = include_str!("../../../konnect-ipc/tests/fixtures/live_ipc.kicad_pcb");
+        let hole = board
+            .split("\n\t(footprint ")
+            .find(|block| block.contains("\"Reference\" \"MH4\""));
+        let unlocked: Vec<_> = hole
+            .unwrap()
+            .split("\n\t\t(")
+            .filter(|clause| clause.contains("(unlocked yes)"))
+            .map(|clause| clause.lines().next().unwrap())
+            .collect();
+        assert_eq!(
+            unlocked,
+            [
+                "property \"Datasheet\" \"\"",
+                "property \"Description\" \"\""
+            ]
+        );
+    }
+
+    /// The user text of a board that contains no `unlocked` clause at all.
+    #[test]
+    fn kicad_reports_ordinary_user_text_as_kept_upright() {
+        let instance = kiapi::board::types::FootprintInstance::decode(
+            include_bytes!("../../tests/fixtures/board_only_shared_reference.ipc.bin").as_slice(),
+        )
+        .unwrap();
+        assert!(user_text_attributes(&instance).keep_upright);
+        let board = include_str!(
+            "../../../konnect-ipc/tests/fixtures/board_only_shared_reference.kicad_pcb"
+        );
+        assert!(!board.contains("unlocked"));
+    }
+
+    #[test]
+    fn unlocked_user_text_reaches_the_board_and_settles() {
+        let nets = BTreeMap::from([("ROW1".to_string(), 11), ("COL1".to_string(), 12)]);
+        for (clause, keep_upright, angle) in [
+            ("", true, 0.0),
+            ("(unlocked no)", true, 0.0),
+            ("(unlocked yes)", false, 180.0),
+        ] {
+            let source = LIBRARY_FOOTPRINT.replacen(
+                "(at 0 1.5 0) (layer \"F.Fab\")",
+                &format!("(at 0 1.5 0) {clause} (layer \"F.Fab\")"),
+                1,
+            );
+            let library = parse_library_footprint("Test:Socket", &source).unwrap();
+            let mut current = current_instance(kiapi::board::types::BoardLayer::BlFCu);
+            current.orientation = Some(kiapi::common::types::Angle {
+                value_degrees: 180.0,
+            });
+            let update = |current: &_| {
+                build_updated_instance(current, &library, &nets, &BTreeSet::new()).unwrap()
+            };
+            let applied = kiapi::board::types::FootprintInstance::decode(
+                update(&current).item.value.as_slice(),
+            )
+            .unwrap();
+            let attributes = user_text_attributes(&applied);
+            assert_eq!(attributes.keep_upright, keep_upright, "{clause}");
+            assert_eq!(attributes.angle.unwrap().value_degrees, angle, "{clause}");
+            assert!(update(&applied).changed_domains.is_empty(), "{clause}");
         }
     }
 

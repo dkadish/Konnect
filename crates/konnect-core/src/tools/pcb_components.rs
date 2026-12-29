@@ -346,6 +346,12 @@ fn text_hidden(node: &konnect_sexp::SexpNode) -> bool {
             .any(|child| child.as_str() == Some("hide"))
 }
 
+/// Whether KiCad turns this text by 180° rather than draw it upside down.
+/// `(unlocked yes)` switches that off; KiCad omits the clause otherwise.
+fn text_kept_upright(node: &konnect_sexp::SexpNode) -> bool {
+    node.find_str("unlocked") != Some("yes")
+}
+
 /// `(effects (font (size h w)))` glyph size, defaulting to KiCad's 1 mm.
 fn text_size(node: &konnect_sexp::SexpNode) -> f64 {
     node.find("effects")
@@ -519,6 +525,7 @@ fn extract_graphic_definitions_with_properties(
             layer: graphic_layer(text, "fp_text")?,
             size: text_size(text),
             stroke_width_mm: text_stroke_width(text),
+            keep_upright: text_kept_upright(text),
         });
     }
     let properties = if include_properties {
@@ -549,6 +556,7 @@ fn extract_graphic_definitions_with_properties(
             layer,
             size: text_size(property),
             stroke_width_mm: text_stroke_width(property),
+            keep_upright: text_kept_upright(property),
         });
     }
     Ok(graphics)
