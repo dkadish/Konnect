@@ -736,6 +736,46 @@ pub enum IpcFootprint3DModelEditOutcome {
     },
 }
 
+/// New file paths for one placed footprint's 3D models. Everything else about
+/// each model stays as `before` recorded it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IpcFootprint3DModelPathEdit {
+    pub before: IpcFootprint3DModelSnapshot,
+    /// One path per entry of `before.models`, in the same order.
+    pub paths: Vec<String>,
+}
+
+impl IpcFootprint3DModelPathEdit {
+    /// The model list the footprint must hold once this edit is applied.
+    pub fn expected_models(&self) -> Vec<IpcFootprint3DModel> {
+        self.before
+            .models
+            .iter()
+            .zip(&self.paths)
+            .map(|(model, path)| IpcFootprint3DModel {
+                filename: path.clone(),
+                ..model.clone()
+            })
+            .collect()
+    }
+}
+
+/// Readback-derived result of repathing the 3D models of several footprints.
+/// A refusal KiCad gave with the board proven unchanged is an `Err` instead.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum IpcFootprint3DModelPathsOutcome {
+    /// These footprints no longer match their `before`; nothing was sent.
+    Conflict { footprints: Vec<String> },
+    Applied {
+        after: Vec<IpcFootprint3DModelSnapshot>,
+    },
+    /// Fresh readback did not show these footprints with the requested paths.
+    Uncertain {
+        footprints: Vec<String>,
+        reason: String,
+    },
+}
+
 /// The result of a `flip_footprint` call against a live KiCad IPC session.
 ///
 /// Three outcomes, not two (accepted contract for issue #604): a definite

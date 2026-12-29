@@ -1003,6 +1003,36 @@ impl std::fmt::Display for IpcFailure {
     }
 }
 
+/// The environment's `KICAD_API_TOKEN`, when it belongs to `endpoint`.
+///
+/// KiCad exports the token together with `KICAD_API_SOCKET`, and it identifies
+/// that one KiCad. Another instance answers a foreign token with
+/// `AS_TOKEN_MISMATCH` and accepts a request that carries none.
+fn token_for_endpoint(endpoint: &str, environment_socket: &str, token: String) -> String {
+    let bare = |address: &str| address.trim_start_matches("ipc://").to_string();
+    if !environment_socket.is_empty() && bare(endpoint) != bare(environment_socket) {
+        return String::new();
+    }
+    token
+}
+
+/// What one endpoint says about one requested board, from
+/// [`KiCadIpcClient::probe_board`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BoardProbe {
+    /// Its PCB editor holds exactly this board.
+    Open,
+    /// Its PCB editor answered and holds only these other boards, or none.
+    OtherBoards(Vec<String>),
+    /// KiCad answered and has no PCB editor here, as the project manager does.
+    NoPcbEditor,
+    /// Nothing listens here, so no KiCad was reached.
+    Unreachable(String),
+    /// A KiCad may be here but gave no usable answer: still starting, busy
+    /// behind a dialog, or naming its documents ambiguously.
+    Unanswered(String),
+}
+
 pub struct KiCadIpcClient {
     socket_path: String,
     kicad_token: String,
@@ -1033,9 +1063,14 @@ impl KiCadIpcClient {
         } else {
             path
         };
+        let kicad_token = token_for_endpoint(
+            &effective_path,
+            &std::env::var("KICAD_API_SOCKET").unwrap_or_default(),
+            std::env::var("KICAD_API_TOKEN").unwrap_or_default(),
+        );
         KiCadIpcClient {
             socket_path: effective_path,
-            kicad_token: std::env::var("KICAD_API_TOKEN").unwrap_or_default(),
+            kicad_token,
             client_name: format!("konnect-{}", std::process::id()),
             bound_board: std::sync::Mutex::new(None),
             recovery: None,
@@ -1799,6 +1834,50 @@ impl KiCadIpcClient {
     /// Get the list of open documents (boards).
     pub fn get_open_documents(&self) -> Result<Vec<kiapi::common::types::DocumentSpecifier>> {
         self.get_open_documents_for(IpcEditorKind::Pcb)
+    }
+
+    /// Ask this endpoint whether its PCB editor holds `requested`, waiting at
+    /// most `recv_timeout` for the reply. Changes nothing, in KiCad or in this
+    /// client's bound board.
+    pub fn probe_board(&self, requested: &Path, recv_timeout: std::time::Duration) -> BoardProbe {
+        let command = kiapi::common::commands::GetOpenDocuments {
+            r#type: kiapi::common::types::DocumentType::DoctypePcb as i32,
+        };
+        let documents = self
+            .send_command_within(
+                &command,
+                "kiapi.common.commands.GetOpenDocuments",
+                recv_timeout,
+            )
+            .and_then(|reply| {
+                unpack_required::<kiapi::common::commands::GetOpenDocumentsResponse>(
+                    reply,
+                    "GetOpenDocuments",
+                )
+            });
+        let documents = match documents {
+            Ok(response) => response.documents,
+            Err(error) if is_transport_unreachable(&error) => {
+                return BoardProbe::Unreachable(format!("{error:#}"))
+            }
+            Err(error) => {
+                let unhandled = ApiStatusError::from_error(&error).is_some_and(|status| {
+                    status.code == kiapi::common::ApiStatusCode::AsUnhandled as i32
+                });
+                return if unhandled {
+                    BoardProbe::NoPcbEditor
+                } else {
+                    BoardProbe::Unanswered(format!("{error:#}"))
+                };
+            }
+        };
+        match select_requested_board(&documents, requested) {
+            Ok(_) => BoardProbe::Open,
+            Err(error) if error.proves_not_open() => {
+                BoardProbe::OtherBoards(board_document_labels(&documents))
+            }
+            Err(error) => BoardProbe::Unanswered(error.to_string()),
+        }
     }
 
     /// Resolve the filenames of every open PCB document, including relative
@@ -3505,6 +3584,190 @@ impl KiCadIpcClient {
                 },
             }),
         }
+    }
+
+    /// Every placed footprint with its KIID and 3D-model snapshot, from one read.
+    fn footprints_with_3d_models_in(
+        &self,
+        document: kiapi::common::types::DocumentSpecifier,
+    ) -> Result<
+        Vec<(
+            kiapi::board::types::FootprintInstance,
+            crate::types::IpcFootprint3DModelSnapshot,
+        )>,
+    > {
+        self.get_items_in(
+            document,
+            kiapi::common::types::KiCadObjectType::KotPcbFootprint,
+        )?
+        .iter()
+        .filter(|item| crate::builders::any_is(item, "kiapi.board.types.FootprintInstance"))
+        .map(|item| {
+            let footprint = kiapi::board::types::FootprintInstance::decode(item.value.as_slice())
+                .context("KiCad returned a footprint that does not decode")?;
+            let reference = footprint
+                .reference_field
+                .as_ref()
+                .and_then(|field| field.text.as_ref())
+                .and_then(|text| text.text.as_ref())
+                .map(|text| text.text.clone())
+                .unwrap_or_default();
+            let kiid = footprint
+                .id
+                .as_ref()
+                .map(|id| id.value.clone())
+                .filter(|value| !value.is_empty())
+                .with_context(|| format!("footprint '{reference}' has no KIID"))?;
+            let models = Self::footprint_3d_models(&footprint)
+                .with_context(|| format!("footprint '{reference}' ({kiid})"))?;
+            let snapshot = crate::types::IpcFootprint3DModelSnapshot {
+                reference,
+                kiid,
+                models,
+            };
+            Ok((footprint, snapshot))
+        })
+        .collect()
+    }
+
+    /// Read the ordered 3D-model lists of every placed footprint.
+    pub fn footprint_3d_model_snapshots_in(
+        &self,
+        document: kiapi::common::types::DocumentSpecifier,
+    ) -> Result<Vec<crate::types::IpcFootprint3DModelSnapshot>> {
+        Ok(self
+            .footprints_with_3d_models_in(document)?
+            .into_iter()
+            .map(|(_, snapshot)| snapshot)
+            .collect())
+    }
+
+    /// Change 3D-model file paths on several placed footprints with one
+    /// `UpdateItems` request in one KiCad undo transaction, then prove the
+    /// result through a fresh readback. Footprints are identified by KIID.
+    /// Nothing is sent when any of them differs from its `before`. This method
+    /// never saves the board.
+    pub fn set_footprint_3d_model_paths_in(
+        &self,
+        document: kiapi::common::types::DocumentSpecifier,
+        edits: &[crate::types::IpcFootprint3DModelPathEdit],
+    ) -> Result<crate::types::IpcFootprint3DModelPathsOutcome> {
+        use crate::types::IpcFootprint3DModelPathsOutcome::{Applied, Conflict, Uncertain};
+
+        let name = |snapshot: &crate::types::IpcFootprint3DModelSnapshot| {
+            format!("{} ({})", snapshot.reference, snapshot.kiid)
+        };
+        for edit in edits {
+            anyhow::ensure!(
+                edit.paths.len() == edit.before.models.len(),
+                "footprint {} has {} 3D models but {} paths were given",
+                name(&edit.before),
+                edit.before.models.len(),
+                edit.paths.len()
+            );
+        }
+        if edits.is_empty() {
+            return Ok(Applied { after: Vec::new() });
+        }
+
+        let mut held: std::collections::HashMap<_, _> = self
+            .footprints_with_3d_models_in(document.clone())?
+            .into_iter()
+            .map(|(footprint, snapshot)| (snapshot.kiid.clone(), (footprint, snapshot)))
+            .collect();
+        let mut updates = Vec::with_capacity(edits.len());
+        let mut changed_since = Vec::new();
+        for edit in edits {
+            let Some((mut footprint, _)) = held
+                .remove(&edit.before.kiid)
+                .filter(|(_, observed)| *observed == edit.before)
+            else {
+                changed_since.push(name(&edit.before));
+                continue;
+            };
+            let items = footprint
+                .definition
+                .iter_mut()
+                .flat_map(|definition| &mut definition.items)
+                .filter(|item| crate::builders::any_is(item, "kiapi.board.types.Footprint3DModel"));
+            // Only the path is touched, in the message KiCad itself sent.
+            for (item, path) in items.zip(&edit.paths) {
+                let mut model =
+                    kiapi::board::types::Footprint3DModel::decode(item.value.as_slice())?;
+                model.filename.clone_from(path);
+                *item = crate::builders::pack_any(&model, "kiapi.board.types.Footprint3DModel");
+            }
+            updates.push(crate::builders::pack_any(
+                &footprint,
+                "kiapi.board.types.FootprintInstance",
+            ));
+        }
+        if !changed_since.is_empty() {
+            return Ok(Conflict {
+                footprints: changed_since,
+            });
+        }
+
+        let mutation = self.run_commit("Change 3D model paths", |client| {
+            client.update_items_in(document.clone(), updates)
+        });
+        let readback = match self.footprint_3d_model_snapshots_in(document) {
+            Ok(readback) => readback,
+            Err(error) => {
+                return Ok(Uncertain {
+                    footprints: edits.iter().map(|edit| name(&edit.before)).collect(),
+                    reason: match mutation {
+                        Ok(()) => format!("the board could not be read back: {error:#}"),
+                        Err(rejected) => format!(
+                            "the update returned an error ({rejected:#}) and the board could not \
+                             be read back: {error:#}"
+                        ),
+                    },
+                })
+            }
+        };
+        let observed: std::collections::HashMap<_, _> = readback
+            .into_iter()
+            .map(|snapshot| (snapshot.kiid.clone(), snapshot))
+            .collect();
+        let models_of = |edit: &crate::types::IpcFootprint3DModelPathEdit| {
+            observed
+                .get(&edit.before.kiid)
+                .map(|snapshot| &snapshot.models)
+        };
+        let unconfirmed: Vec<String> = edits
+            .iter()
+            .filter(|edit| models_of(edit) != Some(&edit.expected_models()))
+            .map(|edit| name(&edit.before))
+            .collect();
+        if unconfirmed.is_empty() {
+            return Ok(Applied {
+                after: edits
+                    .iter()
+                    .filter_map(|edit| observed.get(&edit.before.kiid).cloned())
+                    .collect(),
+            });
+        }
+        let reason = match mutation {
+            Err(error)
+                if edits
+                    .iter()
+                    .all(|edit| models_of(edit) == Some(&edit.before.models)) =>
+            {
+                return Err(error).context(
+                    "KiCad rejected the 3D-model path change; fresh readback confirmed every \
+                     footprint is unchanged",
+                );
+            }
+            Err(error) => format!("the update returned an error: {error:#}"),
+            Ok(()) => "KiCad accepted the update".to_string(),
+        };
+        Ok(Uncertain {
+            footprints: unconfirmed,
+            reason: format!(
+                "{reason}, and fresh readback did not show the requested paths on every footprint"
+            ),
+        })
     }
 
     /// Flip a placed footprint to `target_layer` ("F.Cu" or "B.Cu") using
@@ -5794,6 +6057,24 @@ mod recovery_tests {
 #[cfg(test)]
 mod diagnostic_tests {
     use super::*;
+
+    /// KiCad exports its token with its socket, and any other instance answers
+    /// that token with `AS_TOKEN_MISMATCH`.
+    #[test]
+    fn the_environment_token_is_only_sent_to_the_kicad_that_issued_it() {
+        let token = |endpoint: &str, environment: &str| {
+            token_for_endpoint(endpoint, environment, "secret".to_string())
+        };
+        let manager = "ipc:///tmp/kicad/api.sock";
+        assert_eq!(token(manager, manager), "secret");
+        assert_eq!(token("/tmp/kicad/api.sock", manager), "secret");
+        assert_eq!(token("ipc:///tmp/kicad/api-42.sock", manager), "");
+        assert_eq!(
+            token(manager, ""),
+            "secret",
+            "a token with no socket is as before"
+        );
+    }
 
     #[test]
     fn receive_timeout_is_typed_unknown_not_unreachable() {

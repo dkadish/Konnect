@@ -67,6 +67,119 @@ fn detect_ipc_address_in(
         .map(|path| format_address(path))
 }
 
+/// The file name KiCad gives the socket of a process that found the default
+/// `api.sock` already served by another KiCad: `api-<pid>.sock`. A PCB editor
+/// started on its own next to a running project manager lands there.
+fn process_socket_name(pid: u32) -> String {
+    format!("api-{pid}.sock")
+}
+
+/// The process id in a socket path named by [`process_socket_name`].
+fn process_socket_pid(path: &Path) -> Option<u32> {
+    path.file_name()?
+        .to_str()?
+        .strip_prefix("api-")?
+        .strip_suffix(".sock")?
+        .parse()
+        .ok()
+}
+
+/// Every KiCad endpoint this user could talk to, default path first.
+///
+/// [`detect_ipc_address`] answers with the default path only, which belongs to
+/// whichever KiCad started first. Candidates, not proven endpoints, exactly as
+/// there: only metadata is read, and a socket left by a finished KiCad is
+/// still listed.
+pub fn detect_ipc_addresses() -> Vec<String> {
+    let mut paths = candidate_socket_paths();
+    for directory in socket_directories() {
+        paths.extend(process_sockets_in(&directory));
+    }
+    paths.retain(|path| is_adoptable(path));
+    paths.iter().map(|path| format_address(path)).collect()
+}
+
+/// Where the KiCad process `pid` may be listening: its own socket, or the
+/// default one when no other KiCad had claimed it. Empty until one exists.
+pub fn ipc_addresses_of_process(pid: u32) -> Vec<String> {
+    let mut paths: Vec<PathBuf> = socket_directories()
+        .iter()
+        .map(|directory| directory.join(process_socket_name(pid)))
+        .collect();
+    paths.extend(candidate_socket_paths());
+    paths.retain(|path| is_adoptable(path));
+    paths.iter().map(|path| format_address(path)).collect()
+}
+
+/// Whether the KiCad behind an `api-<pid>.sock` address is certainly gone.
+///
+/// Such an endpoint is served by one process for that process's life, and
+/// KiCad leaves the socket file behind, so the process is what is checked.
+/// `false` for every other address, whose owner its name does not say.
+pub fn ipc_address_owner_exited(address: &str) -> bool {
+    let path = Path::new(address.strip_prefix("ipc://").unwrap_or(address));
+    process_socket_pid(path).is_some_and(|pid| process_exited(path, pid))
+}
+
+#[cfg(unix)]
+fn process_exited(_path: &Path, pid: u32) -> bool {
+    let Ok(pid) = libc::pid_t::try_from(pid) else {
+        return true;
+    };
+    // SAFETY: signal 0 delivers nothing; it only asks whether `pid` exists.
+    let alive = pid > 0 && unsafe { libc::kill(pid, 0) } == 0;
+    !alive && std::io::Error::last_os_error().raw_os_error() != Some(libc::EPERM)
+}
+
+/// A named pipe disappears with the process that served it.
+#[cfg(windows)]
+fn process_exited(path: &Path, _pid: u32) -> bool {
+    !is_adoptable(path)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn process_exited(_path: &Path, _pid: u32) -> bool {
+    false
+}
+
+fn socket_directories() -> Vec<PathBuf> {
+    candidate_socket_paths()
+        .iter()
+        .filter_map(|path| path.parent().map(Path::to_path_buf))
+        .collect()
+}
+
+#[cfg(not(windows))]
+fn process_sockets_in(directory: &Path) -> Vec<PathBuf> {
+    let mut paths: Vec<PathBuf> = std::fs::read_dir(directory)
+        .map(|entries| entries.flatten().map(|entry| entry.path()).collect())
+        .unwrap_or_default();
+    paths.retain(|path| process_socket_pid(path).is_some());
+    paths.sort();
+    paths
+}
+
+#[cfg(windows)]
+fn process_sockets_in(directory: &Path) -> Vec<PathBuf> {
+    process_sockets_among(directory, pipe_names())
+}
+
+/// The names bound in the pipe namespace that are per-process sockets in
+/// `directory`, compared case-insensitively as [`is_adoptable`] does.
+#[cfg(any(windows, test))]
+fn process_sockets_among(directory: &Path, names: Vec<std::ffi::OsString>) -> Vec<PathBuf> {
+    let wanted = directory.to_string_lossy().to_lowercase();
+    let mut paths: Vec<PathBuf> = names.into_iter().map(PathBuf::from).collect();
+    paths.retain(|path| {
+        process_socket_pid(path).is_some()
+            && path
+                .parent()
+                .is_some_and(|parent| parent.to_string_lossy().to_lowercase() == wanted)
+    });
+    paths.sort();
+    paths
+}
+
 /// Whether this socket belongs to the user running Konnect.
 ///
 /// A detected socket is adopted as the board endpoint unread, so a path
@@ -191,6 +304,67 @@ fn format_address(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_process_socket_names_its_process() {
+        let path = Path::new("/tmp/kicad").join(process_socket_name(4711));
+        assert_eq!(path, Path::new("/tmp/kicad/api-4711.sock"));
+        assert_eq!(process_socket_pid(&path), Some(4711));
+        for other in ["api.sock", "api.lock", "api-.sock", "api-x.sock", "other"] {
+            assert_eq!(process_socket_pid(Path::new(other)), None, "{other}");
+        }
+    }
+
+    /// KiCad leaves its socket file behind, so the file says nothing about
+    /// whether the editor is still there. The process does.
+    #[cfg(unix)]
+    #[test]
+    fn a_process_socket_is_abandoned_once_its_process_is_gone() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let address = format!("ipc:///tmp/kicad/{}", process_socket_name(child.id()));
+        assert!(!ipc_address_owner_exited(&address));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(ipc_address_owner_exited(&address));
+        // The default path does not say whose it is.
+        assert!(!ipc_address_owner_exited("ipc:///tmp/kicad/api.sock"));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn per_process_sockets_are_listed_and_other_files_are_not() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["api.sock", "api.lock", "api-20.sock", "api-10.sock"] {
+            std::fs::write(dir.path().join(name), "").unwrap();
+        }
+        assert_eq!(
+            process_sockets_in(dir.path()),
+            [
+                dir.path().join("api-10.sock"),
+                dir.path().join("api-20.sock")
+            ]
+        );
+        assert!(process_sockets_in(&dir.path().join("missing")).is_empty());
+    }
+
+    #[test]
+    fn per_process_pipes_are_matched_by_directory_without_case() {
+        let directory = Path::new("/Temp/KiCad");
+        let names = [
+            "/temp/kicad/api-7.sock",
+            "/elsewhere/api-8.sock",
+            "/temp/kicad/api.sock",
+        ]
+        .map(std::ffi::OsString::from)
+        .to_vec();
+        assert_eq!(
+            process_sockets_among(directory, names),
+            [PathBuf::from("/temp/kicad/api-7.sock")]
+        );
+    }
 
     #[test]
     fn candidates_start_with_the_temp_dir_socket() {

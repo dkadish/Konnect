@@ -87,7 +87,9 @@ Konnect/
 │   │       │   └── meta_tools.rs    # 7 baseline meta-tools + Unix stdio reload
 │   │       └── tools/
 │   │           ├── mod.rs            # ToolDef, ToolContext, tool! macro, helpers, kicad_config_dir()
+│   │           ├── board_editor.rs   # launch_kicad_ui board mode: open one board, remember its editor's endpoint
 │   │           ├── board_source.rs   # board_source selector: live-vs-saved board reads + provenance
+│   │           ├── launch.rs         # start the viewer or KiCad detached from stdio; report an exit during startup
 │   │           ├── live_board.rs     # what KiCad's answer proves about one board, shared by read and write gates
 │   │           ├── cli.rs            # kicad-cli v10 subprocess wrapper (verified against actual binary)
 │   │           ├── svg_import.rs     # SVG parsing + Bezier flattening for import_svg_logo (usvg-backed)
