@@ -29,7 +29,8 @@ use konnect_sexp::{
         pin_outward_direction, read_schematic,
     },
     writer::{
-        apply_edits, find_direct_child_blocks, read_consistent, write_atomic_if_unchanged, SexpEdit,
+        apply_edits, find_direct_child_blocks, find_property_value, read_consistent,
+        write_atomic_if_unchanged, SexpEdit,
     },
     ItemAnchor, ItemId, SchematicCommand, SexpError,
 };
@@ -1116,13 +1117,9 @@ fn component_target_from_source(
             .map_err(|error| ComponentDeleteTargetError::from_sexp(path, error))?;
         let mut fields = BTreeMap::new();
         for property in node.find_all("property") {
-            let Some(name) = property.get(1).and_then(|value| value.as_str()) else {
+            let Some((name, value)) = property.property_entry() else {
                 continue;
             };
-            let value = property
-                .get(2)
-                .and_then(|value| value.as_str())
-                .unwrap_or_default();
             if fields.insert(name.to_owned(), value.to_owned()).is_some() {
                 return Err(ComponentDeleteTargetError::Ambiguous {
                     target: format!("component {reference} unit {} field {name}", instance.unit),
@@ -2364,7 +2361,6 @@ pub(crate) fn set_property_value(
     }
 
     let escaped_field = escape_property_text(field);
-    let field_search = format!(r#"(property "{escaped_field}" ""#);
     let escaped_value = escape_property_text(new_value);
     let mut edits = Vec::new();
     let mut updated = 0;
@@ -2372,8 +2368,8 @@ pub(crate) fn set_property_value(
 
     for (start, end) in blocks {
         let block = &content[start..end];
-        if let Some(relative) = block.find(&field_search) {
-            let value_start = start + relative + field_search.len();
+        if let Some((_, value_start)) = find_property_value(block, &escaped_field) {
+            let value_start = start + value_start;
             let value_end = closing_quote(content, value_start)
                 .ok_or_else(|| format!("'{field}' property on '{reference}' is malformed"))?;
             edits.push(SexpEdit::replace(
@@ -2492,7 +2488,6 @@ fn set_property_placement(
         )));
     }
     let escaped_field = escape_property_text(field);
-    let field_search = format!(r#"(property "{escaped_field}" ""#);
     let mut edits = Vec::new();
     let mut touched = 0usize;
 
@@ -2512,7 +2507,7 @@ fn set_property_placement(
                 continue;
             }
         }
-        let Some(relative) = block.find(&field_search) else {
+        let Some((relative, value_start)) = find_property_value(block, &escaped_field) else {
             return Err(PlacementRefusal::TargetMissing(format!(
                 "'{reference}' has no '{field}' property on one of its placed units"
             )));
@@ -2530,7 +2525,7 @@ fn set_property_placement(
         // "(hide " — searching the whole property block rewrites the value
         // instead of the placement, and the result is still valid
         // S-expression, so nothing downstream notices.
-        let value_start = start + relative + field_search.len();
+        let value_start = start + value_start;
         let value_end = closing_quote(content, value_start).ok_or_else(|| {
             PlacementRefusal::MalformedFile(format!(
                 "'{field}' property on '{reference}' is malformed"
@@ -4170,8 +4165,8 @@ async fn handle_replace_component(
     // Ensure the new library symbol definition is present. Bail BEFORE writing:
     // a replace that can't embed its definition would leave the component
     // netlist-invisible (#34).
-    if !super::ensure_lib_symbol_in_schematic(&mut content, &new_lib_id, &src) {
-        return Ok(crate::tools::lib_symbol_not_found_error(&new_lib_id, &src));
+    if let Err(error) = super::ensure_lib_symbol_in_schematic(&mut content, &new_lib_id, &src) {
+        return Ok(error);
     }
 
     // A replacement changes pin geometry while preserving only symbol UUID,
@@ -5162,6 +5157,32 @@ mod tests {
         assert_eq!(sch.symbols.by_reference("U1").unwrap().unit, 2);
     }
 
+    /// dkadish/Konnect#32: on a CRLF sheet without a lib_symbols section the
+    /// replacement succeeded and the new definition was never saved.
+    #[tokio::test]
+    async fn replace_component_embeds_the_definition_in_a_crlf_file() {
+        let (dir, _env) = stub_symbol_dir();
+        let path = dir.path().join("crlf.kicad_sch");
+        let source = "(kicad_sch\n\t(version 20260306)\n\t(generator \"eeschema\")\n\t(uuid \"sheet-1\")\n\t(paper \"A4\")\n\t(symbol\n\t\t(lib_id \"Old:R\")\n\t\t(at 50.8 50.8 0)\n\t\t(unit 1)\n\t\t(uuid \"r1\")\n\t\t(property \"Reference\" \"R1\"\n\t\t\t(at 50.8 50.8 0)\n\t\t)\n\t\t(property \"Value\" \"1k\"\n\t\t\t(at 50.8 50.8 0)\n\t\t)\n\t\t(instances\n\t\t\t(project \"\"\n\t\t\t\t(path \"/sheet-1\"\n\t\t\t\t\t(reference \"R1\")\n\t\t\t\t\t(unit 1)\n\t\t\t\t)\n\t\t\t)\n\t\t)\n\t)\n)\n";
+        std::fs::write(&path, source.replace('\n', "\r\n")).unwrap();
+
+        let result = handle_replace_component(
+            &json!({
+                "schematic": path.display().to_string(),
+                "reference": "R1",
+                "new_lib_id": "Device:R"
+            }),
+            &test_ctx(),
+        )
+        .await
+        .unwrap();
+
+        assert!(!result.is_error, "{:?}", result.content);
+        let after = std::fs::read_to_string(&path).unwrap();
+        assert!(after.contains(STUB_MARKER), "{after}");
+        assert_eq!(after.matches('\n').count(), after.matches("\r\n").count());
+    }
+
     #[tokio::test]
     async fn add_component_repairs_legacy_file_without_root_uuid() {
         let (dir, _env) = stub_symbol_dir();
@@ -5777,6 +5798,67 @@ mod tests {
         let body: serde_json::Value = serde_json::from_str(text).unwrap();
         assert_eq!(body["updated_count"], json!(0));
         assert_eq!(body["unchanged"], json!(["Device:R"]));
+    }
+
+    /// An `edit_symbol_pin` library edit reaches a placed symbol through
+    /// `update_symbols_from_library`.
+    #[tokio::test]
+    async fn an_edited_library_pin_reaches_the_schematic() {
+        let (symdir, _env) = stub_symbol_dir();
+        let path = symdir.path().join("edited_pin.kicad_sch");
+        let ctx = test_ctx();
+        handle_create_schematic(&json!({ "path": path.display().to_string() }), &ctx)
+            .await
+            .unwrap();
+        let placed = handle_add_schematic_component(
+            &json!({ "schematic": path.display().to_string(), "lib_id": "Device:R",
+                     "reference": "R1", "x": 100.0, "y": 100.0 }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+        assert!(!placed.is_error, "{placed:?}");
+
+        let lib = symdir
+            .path()
+            .join("Device.kicad_symdir")
+            .join("R.kicad_sym");
+        let edited = crate::tools::library::handle_edit_symbol_pin(
+            &json!({ "library_path": lib.display().to_string(), "symbol_name": "R",
+                     "pin_number": "2", "name": "RESERVED", "type": "no_connect" }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+        assert!(!edited.is_error, "{edited:?}");
+
+        let done = handle_update_symbols_from_library(
+            &json!({ "schematic": path.display().to_string() }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+        assert!(!done.is_error, "{done:?}");
+        let after = konnect_sexp::parse_sexp(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let symbol = after.find("lib_symbols").unwrap().find("symbol").unwrap();
+        let pins = symbol.find("symbol").unwrap().find_all("pin");
+        let observed: Vec<_> = pins
+            .iter()
+            .map(|pin| {
+                (
+                    pin.find_str("number"),
+                    pin.get(1).and_then(|t| t.as_str()),
+                    pin.find_str("name"),
+                )
+            })
+            .collect();
+        assert_eq!(
+            observed,
+            [
+                (Some("1"), Some("passive"), Some("~")),
+                (Some("2"), Some("no_connect"), Some("RESERVED")),
+            ]
+        );
     }
 
     #[tokio::test]

@@ -73,6 +73,11 @@ unknown and `owner` is `null`; corroborate with
 
 Run these first — they are fast and catch the most critical issues.
 
+All three read one file by default. On a design with child sheets, pass
+`schematic_scope: "hierarchy"` with the root schematic. A result that lists
+child sheets as not checked, or whose `status` is `partial`, is not a pass for
+the whole design.
+
 ### Level 1: Structural Integrity
 
 ```
@@ -107,6 +112,10 @@ A one-pin net is a heuristic review candidate:
 - Incomplete wiring (forgot to connect the other end)
 - Orphan net labels (typo in name, so it does not match)
 - Leftover stubs from deleted components
+
+Buses are followed by the names of their members. Nets that go through a bus to a
+sheet that was not checked are listed separately: they are not findings, but the
+pins on that sheet were not counted.
 
 ---
 
@@ -226,6 +235,11 @@ not evaluate the full design`. Report that verdict verbatim, explain the
 diagnostics and unevaluated coverage, and do not describe the design as ready,
 passing, clean, or looking good. Findings gathered before the coverage gap are
 still valid and should still be reported.
+
+The response holds the most serious findings that fit in 20,000 characters, plus
+`findings_by_rule` counts for all of them. When `findings_page.omitted` is not
+zero, say so, and read the rest by passing `findings_page.next_offset` as
+`offset`, or by setting `output` to a `.json` path and reading that file.
 
 Collect direct `run_erc`, `get_drc_violations`, short, and connectivity evidence
 separately. Then compare the aggregate findings with that stronger evidence and

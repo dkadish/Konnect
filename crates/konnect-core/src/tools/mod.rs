@@ -41,15 +41,19 @@ pub mod sch_analysis;
 pub(crate) mod sch_annotate;
 pub mod sch_batch;
 pub mod sch_bus;
+pub(crate) mod sch_bus_names;
 pub mod sch_components;
 pub(crate) mod sch_connectivity;
+pub(crate) mod sch_design_nets;
 pub mod sch_export;
 pub mod sch_hierarchy;
 pub mod sch_wiring;
 pub mod schematic_builder;
 #[cfg(test)]
 mod schematic_placement_tests;
+pub(crate) mod sheet_files;
 pub mod svg_import;
+mod symbol_fields;
 pub mod templates;
 pub mod verification;
 
@@ -1733,55 +1737,73 @@ pub fn lib_symbol_not_found_error(
 /// Insert a symbol definition into the schematic's lib_symbols section.
 /// Creates the lib_symbols section if it doesn't exist. Skips if already present.
 ///
-/// Returns `false` when `lib_id` cannot be resolved — callers must surface
-/// that as an error rather than writing a definition-less instance (#34).
-#[must_use]
+/// Returns the error to report when `lib_id` cannot be resolved or the file has
+/// no place for a definition. `content` is then unchanged, and callers must not
+/// write a definition-less instance (#34).
 pub fn ensure_lib_symbol_in_schematic(
     content: &mut String,
     lib_id: &str,
     src: &dyn konnect_schematic_editor::library::SymbolLibrarySource,
-) -> bool {
-    // Check if already present
-    let lib_id_check = format!("(symbol \"{}\"", lib_id);
-    if content.contains(&lib_id_check) {
-        return true;
+) -> Result<(), CallToolResult> {
+    use konnect_sexp::writer::{find_direct_child_blocks, with_line_endings_of};
+
+    let items = find_direct_child_blocks(content, "kicad_sch");
+    let tag = |&(start, end): &(usize, usize)| {
+        content[start + 1..end]
+            .split(|c: char| c.is_whitespace() || matches!(c, '(' | ')'))
+            .next()
+            .unwrap_or("")
+    };
+    let section = items.iter().find(|item| tag(item) == "lib_symbols");
+
+    if let Some(&(start, end)) = section {
+        let section = &content[start..end];
+        if find_direct_child_blocks(section, "lib_symbols")
+            .iter()
+            .any(|&(s, e)| lib_symbol_name(&section[s..e]) == Some(lib_id))
+        {
+            return Ok(());
+        }
     }
 
     // Flattened: a derived symbol must be embedded with its parent's units
     // copied in, not as a stub kicad-cli can't netlist (#35).
-    let sym_def = match konnect_schematic_editor::library::resolve_lib_symbol_flattened(lib_id, src)
-    {
-        Some(s) => s,
-        None => return false,
+    let Some(sym_def) =
+        konnect_schematic_editor::library::resolve_lib_symbol_flattened(lib_id, src)
+    else {
+        return Err(lib_symbol_not_found_error(lib_id, src));
     };
+    let definition = format!("\n{}\n\t", indent_lib_symbol(&sym_def));
 
-    // Ensure lib_symbols section exists
-    if !content.contains("(lib_symbols") {
-        if let Some(insert_after) = content.find(")\n") {
-            content.insert_str(insert_after + 2, "\n\t(lib_symbols\n\t)\n");
+    let (at, text) = match section {
+        // Before the section's closing bracket.
+        Some(&(_, end)) => (end - 1, definition),
+        // KiCad writes the section after these.
+        None => {
+            let header = items.iter().take_while(|item| {
+                matches!(
+                    tag(item),
+                    "version"
+                        | "generator"
+                        | "generator_version"
+                        | "uuid"
+                        | "paper"
+                        | "title_block"
+                )
+            });
+            let Some(&(_, end)) = header.last() else {
+                return Err(CallToolResult::error(format!(
+                    "Cannot embed '{lib_id}': the schematic does not start with the header \
+                     KiCad writes, so there is no place for its lib_symbols section. \
+                     Nothing was changed."
+                )));
+            };
+            (end, format!("\n\t(lib_symbols{definition})"))
         }
-    }
-
-    // Find the closing paren of lib_symbols and insert before it
-    if let Some(ls_start) = content.find("(lib_symbols") {
-        let mut depth = 0i32;
-        let mut ls_end = ls_start;
-        for (i, ch) in content[ls_start..].char_indices() {
-            match ch {
-                '(' => depth += 1,
-                ')' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        ls_end = ls_start + i;
-                        break;
-                    }
-                }
-                _ => {}
-            }
-        }
-        content.insert_str(ls_end, &format!("\n{}\n\t", indent_lib_symbol(&sym_def)));
-    }
-    true
+    };
+    let text = with_line_endings_of(content, &text).into_owned();
+    content.insert_str(at, &text);
+    Ok(())
 }
 
 /// A resolved library definition indented to sit inside `lib_symbols`. Shared
@@ -1882,6 +1904,7 @@ pub(crate) fn reembed_lib_symbols(
 
     edits.sort_by_key(|&(start, ..)| std::cmp::Reverse(start));
     for (start, end, fresh) in edits {
+        let fresh = konnect_sexp::writer::with_line_endings_of(content, &fresh);
         content.replace_range(start..end, &fresh);
     }
     outcomes
@@ -2036,7 +2059,7 @@ pub struct SheetInstanceContext {
 /// One structurally proven project owner of a schematic file.
 ///
 /// Ownership is not inferred from directory ancestry alone. A child sheet is
-/// owned only when a candidate project's root schematic reaches it through
+/// owned only when one of a candidate project's root schematics reaches it through
 /// parsed `(sheet (property "Sheetfile" ...))` nodes. This is the authority
 /// bound for the ancestor walk: it may inspect every ancestor so deeply nested
 /// sheets continue to work, but an unrelated project can never win merely by
@@ -2044,7 +2067,11 @@ pub struct SheetInstanceContext {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SchematicOwnership {
     pub project_file: std::path::PathBuf,
+    /// The first of `roots` that is the schematic or places it.
     pub root_schematic: std::path::PathBuf,
+    /// Every root sheet of the project, the one named after it first.
+    pub roots: Vec<std::path::PathBuf>,
+    /// The schematic's hierarchy paths under all of `roots`.
     pub instance_paths: Vec<String>,
 }
 
@@ -2140,7 +2167,8 @@ impl SchematicTargetError {
 /// Resolve the unique project whose parsed sheet hierarchy owns `target`.
 ///
 /// Every ancestor `.kicad_pro` is a candidate, independently of whether its
-/// root can be read. Exactly one proven owner resolves normally; no candidates
+/// roots can be read: the schematic named after it, and any other KiCad 10
+/// lists under `schematic.top_level_sheets`. Exactly one proven owner resolves normally; no candidates
 /// means a loose schematic. Otherwise missing/incomplete hierarchy evidence,
 /// no owner, or multiple owners produce `conflict` with every candidate root.
 /// The walk has no arbitrary filesystem-depth bound: membership is the bound,
@@ -2185,55 +2213,46 @@ pub(crate) fn resolve_schematic_ownership(
         }
     }
 
-    let roots = project_files
-        .iter()
-        .map(|path| path.with_extension("kicad_sch"))
-        .collect::<Vec<_>>();
+    let mut candidates = Vec::new();
     let mut owners = Vec::new();
     let mut complete = true;
     for project_file in project_files {
-        let root_schematic = project_file.with_extension("kicad_sch");
-        let Ok(root) = konnect_schematic_editor::Schematic::load(&root_schematic) else {
-            complete = false;
-            continue;
-        };
-        let Some(root_uuid) = root.uuid.clone() else {
-            complete = false;
-            continue;
-        };
+        let (roots, all_listed) = project_roots(&project_file);
+        complete &= all_listed;
+        candidates.extend(roots.iter().cloned());
 
-        let mut instance_paths = Vec::new();
-        if same_schematic_document(&root_schematic, target) {
-            instance_paths.push(format!("/{root_uuid}"));
-        } else {
-            let mut suffix = Vec::new();
-            let mut stack = std::collections::HashSet::new();
-            complete &= collect_sheet_instance_paths(
-                &root_schematic,
-                target,
-                &mut suffix,
-                &mut stack,
-                0,
-                &root_uuid,
-                &mut instance_paths,
-            );
+        let mut reaching = None;
+        let mut instance_paths: Vec<String> = Vec::new();
+        for root_schematic in &roots {
+            let Some(root_uuid) = root_sheet_uuid(root_schematic) else {
+                complete = false;
+                continue;
+            };
+            let found = sheet_file_instance_paths(root_schematic, &root_uuid, target);
+            complete &= found.is_some();
+            let found = found.unwrap_or_default();
+            if !found.is_empty() && reaching.is_none() {
+                reaching = Some(root_schematic.clone());
+            }
+            instance_paths.extend(found);
         }
         instance_paths.sort();
         instance_paths.dedup();
-        if !instance_paths.is_empty() {
+        if let Some(root_schematic) = reaching {
             owners.push(SchematicOwnership {
                 project_file,
                 root_schematic,
+                roots,
                 instance_paths,
             });
         }
     }
 
     owners.sort_by(|left, right| left.root_schematic.cmp(&right.root_schematic));
-    if !roots.is_empty() && (owners.len() != 1 || !complete) {
+    if !candidates.is_empty() && (owners.len() != 1 || !complete) {
         return Err(SchematicTargetError::ProjectConflict {
             target: target.to_path_buf(),
-            roots,
+            roots: candidates,
         });
     }
     Ok(owners.pop())
@@ -2292,7 +2311,57 @@ fn collect_sheet_instance_paths(
     complete
 }
 
-fn same_schematic_document(left: &std::path::Path, right: &std::path::Path) -> bool {
+/// Every root sheet of a project: the schematic named after it, then any other
+/// that KiCad 10 lists and that exists, since a missing one places nothing.
+/// The flag is false when the list could not be read.
+pub(crate) fn project_roots(project_file: &std::path::Path) -> (Vec<std::path::PathBuf>, bool) {
+    let mut roots = vec![project_file.with_extension("kicad_sch")];
+    let Ok(listed) = sheet_files::root_sheets(project_file) else {
+        return (roots, false);
+    };
+    for root in listed {
+        if root.exists() && !same_schematic_document(&root, &roots[0]) {
+            roots.push(root);
+        }
+    }
+    (roots, true)
+}
+
+/// The UUID a root sheet's hierarchy paths start with.
+pub(crate) fn root_sheet_uuid(root_schematic: &std::path::Path) -> Option<String> {
+    konnect_schematic_editor::Schematic::load(root_schematic)
+        .ok()?
+        .uuid
+        .clone()
+}
+
+/// Every hierarchy path the root `root_schematic` gives `target`, sorted:
+/// its own when it is the target, otherwise one per placement. `None` when a sheet on the way cannot be read, so the
+/// set is not known to be complete.
+pub(crate) fn sheet_file_instance_paths(
+    root_schematic: &std::path::Path,
+    root_uuid: &str,
+    target: &std::path::Path,
+) -> Option<Vec<String>> {
+    if same_schematic_document(root_schematic, target) {
+        return Some(vec![format!("/{root_uuid}")]);
+    }
+    let mut found = Vec::new();
+    let complete = collect_sheet_instance_paths(
+        root_schematic,
+        target,
+        &mut Vec::new(),
+        &mut std::collections::HashSet::new(),
+        0,
+        root_uuid,
+        &mut found,
+    );
+    found.sort();
+    found.dedup();
+    complete.then_some(found)
+}
+
+pub(crate) fn same_schematic_document(left: &std::path::Path, right: &std::path::Path) -> bool {
     canonical_schematic_path(left) == canonical_schematic_path(right)
 }
 
@@ -2584,6 +2653,100 @@ pub(crate) mod schematic_target_tests {
                 "/5b9623a5-6d01-41fc-9865-e1bc779418c8/00000000-0000-0000-0000-00004b3a13a4",
             ]
         );
+    }
+
+    /// KiCad 10 lists further root sheets in the project file (#25).
+    #[test]
+    fn sheets_under_every_listed_root_belong_to_the_project() {
+        use sheet_files::fixture;
+        const MAIN: &str = "/d0dc0cde-fd00-4536-b512-b225e546d529";
+        const MID: &str = "5c0eb261-ed77-46f8-b89a-8b0c68833e04";
+        const STRIPS: [&str; 2] = [
+            "960dfe25-e6b4-4474-bf97-e779fae4b5e1",
+            "cec11030-6492-493f-9861-1e0342d636b0",
+        ];
+        let tmp = fixture::project();
+        let folder = tmp.path();
+        fixture::add_second_root(folder);
+        let other = format!("/{}", fixture::OTHER_ROOT);
+
+        for (file, root, paths) in [
+            ("demo.kicad_sch", "demo.kicad_sch", vec![MAIN.to_owned()]),
+            ("other.kicad_sch", "other.kicad_sch", vec![other.clone()]),
+            (
+                "own.kicad_sch",
+                "other.kicad_sch",
+                vec![format!("{other}/{MID}")],
+            ),
+            (
+                "sub/mid.kicad_sch",
+                "demo.kicad_sch",
+                vec![format!("{MAIN}/{MID}")],
+            ),
+            // One file under both roots still has one owner.
+            (
+                "strip.kicad_sch",
+                "demo.kicad_sch",
+                [other.as_str(), MAIN]
+                    .iter()
+                    .flat_map(|root| STRIPS.map(|strip| format!("{root}/{strip}")))
+                    .collect(),
+            ),
+        ] {
+            let owner = resolve_schematic_ownership(&folder.join(file))
+                .unwrap_or_else(|error| panic!("{file}: {error}"))
+                .unwrap();
+            assert_eq!(owner.project_file, folder.join("demo.kicad_pro"), "{file}");
+            assert!(
+                same_schematic_document(&owner.root_schematic, &folder.join(root)),
+                "{file}: {}",
+                owner.root_schematic.display()
+            );
+            assert_eq!(owner.instance_paths, paths, "{file}");
+        }
+    }
+
+    #[test]
+    fn a_sheet_no_listed_root_reaches_is_still_refused() {
+        use sheet_files::fixture;
+        let tmp = fixture::project();
+        let folder = tmp.path().canonicalize().unwrap();
+        fixture::add_second_root(&folder);
+        let stranger = folder.join("stranger.kicad_sch");
+        std::fs::copy(folder.join("strip.kicad_sch"), &stranger).unwrap();
+        let result = resolve_schematic_ownership(&stranger)
+            .unwrap_err()
+            .into_tool_result();
+        assert_conflict(
+            &result,
+            &folder,
+            &[
+                folder.join("demo.kicad_sch"),
+                folder.join("other.kicad_sch"),
+            ],
+        );
+    }
+
+    /// A stale entry places nothing, so it must not block the other sheets.
+    #[test]
+    fn a_listed_root_that_is_missing_does_not_block_the_project() {
+        use sheet_files::fixture;
+        let tmp = fixture::project();
+        fixture::list_second_root(tmp.path());
+        let owner = resolve_schematic_ownership(&tmp.path().join("sub/mid.kicad_sch"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(owner.instance_paths.len(), 1);
+    }
+
+    /// One that is there but unreadable may place the sheet too.
+    #[test]
+    fn a_listed_root_that_cannot_be_read_leaves_ownership_unproven() {
+        use sheet_files::fixture;
+        let tmp = fixture::project();
+        fixture::list_second_root(tmp.path());
+        std::fs::write(tmp.path().join("other.kicad_sch"), "(kicad_sch").unwrap();
+        assert!(resolve_schematic_ownership(&tmp.path().join("sub/mid.kicad_sch")).is_err());
     }
 
     #[test]
@@ -3025,5 +3188,89 @@ mod ipc_failure_evidence_tests {
         });
         assert_eq!(evidence["kind"], "request_failed");
         assert_eq!(evidence["message"], "AS_NOT_READY");
+    }
+}
+
+#[cfg(test)]
+mod embed_lib_symbol_tests {
+    use super::*;
+
+    /// `Lib:Part`, resolvable from a folder of its own.
+    fn library() -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Lib.kicad_sym");
+        std::fs::write(
+            &path,
+            "(kicad_symbol_lib\n\t(version 20251024)\n\t(generator \"test\")\n\t(symbol \"Part\"\n\t\t(property \"Reference\" \"U\"\n\t\t\t(at 0 0 0)\n\t\t)\n\t)\n)\n",
+        )
+        .unwrap();
+        (dir, path)
+    }
+
+    fn embedded_names(content: &str) -> Vec<String> {
+        let tree = konnect_sexp::parse_sexp(content).unwrap();
+        let sections = tree.find_all("lib_symbols");
+        assert_eq!(sections.len(), 1, "{content}");
+        sections[0]
+            .find_all("symbol")
+            .iter()
+            .map(|symbol| symbol.get(1).unwrap().as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    /// `source` with `Lib:Part` embedded, checked for LF and CRLF alike.
+    fn embed(source: &str) -> String {
+        let (_dir, path) = library();
+        let src = move |_: &str| vec![path.clone()];
+        let run = |source: &str| {
+            let mut content = source.to_owned();
+            ensure_lib_symbol_in_schematic(&mut content, "Lib:Part", &src).unwrap();
+            let once = content.clone();
+            ensure_lib_symbol_in_schematic(&mut content, "Lib:Part", &src).unwrap();
+            assert_eq!(content, once, "embedded twice");
+            content
+        };
+        let lf = run(source);
+        assert_eq!(run(&source.replace('\n', "\r\n")), lf.replace('\n', "\r\n"));
+        lf
+    }
+
+    #[test]
+    fn a_missing_section_is_created_with_either_line_ending() {
+        let after = embed(
+            "(kicad_sch\n\t(version 20260306)\n\t(generator \"eeschema\")\n\t(paper \"A4\")\n\t(symbol\n\t\t(lib_id \"Lib:Part\")\n\t)\n)\n",
+        );
+        assert_eq!(embedded_names(&after), ["Lib:Part"]);
+    }
+
+    #[test]
+    fn a_section_is_created_in_a_file_on_one_line() {
+        let after = embed("(kicad_sch (version 20260306) (generator \"x\") (paper \"A4\"))\n");
+        assert_eq!(embedded_names(&after), ["Lib:Part"]);
+    }
+
+    #[test]
+    fn brackets_in_text_do_not_move_the_definition() {
+        for text in ["pull up :)", "open (", "(lib_symbols"] {
+            let after = embed(&format!(
+                "(kicad_sch\n\t(version 20260306)\n\t(title_block\n\t\t(title \"{text}\")\n\t)\n\t(lib_symbols\n\t\t(symbol \"Lib:Other\"\n\t\t\t(property \"Description\" \"{text}\")\n\t\t)\n\t)\n)\n"
+            ));
+            assert_eq!(embedded_names(&after), ["Lib:Other", "Lib:Part"], "{text}");
+        }
+    }
+    #[test]
+    fn a_definition_that_cannot_be_saved_is_an_error() {
+        let (_dir, path) = library();
+        let src = move |_: &str| vec![path.clone()];
+        for (source, lib_id, why) in [
+            ("(kicad_sch)\n", "Lib:Part", "no place"),
+            ("(kicad_sch (version 1))\n", "Lib:Absent", "not found"),
+        ] {
+            let mut content = source.to_owned();
+            let error = ensure_lib_symbol_in_schematic(&mut content, lib_id, &src).unwrap_err();
+            assert!(error.is_error);
+            assert!(format!("{:?}", error.content).contains(why), "{error:?}");
+            assert_eq!(content, source);
+        }
     }
 }

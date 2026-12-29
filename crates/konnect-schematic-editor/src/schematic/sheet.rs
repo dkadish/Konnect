@@ -285,7 +285,7 @@ impl Sheet {
             vec![atom(fmt_f64(self.width)), atom(fmt_f64(self.height))],
         ));
         if self.fields_autoplaced {
-            c.push(SexpNode::List(vec![atom("fields_autoplaced")]));
+            c.push(tagged("fields_autoplaced", vec![atom("yes")]));
         }
         c.extend(self.raw_sub_nodes.iter().cloned());
         c.push(tagged("uuid", vec![qstr(self.uuid.clone())]));

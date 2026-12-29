@@ -3,6 +3,216 @@
 Konnect's tool schemas are public API. This file records intentional argument
 removals and the supported replacement workflow.
 
+## Unreleased: library registration tools move to `library_tables` (minor release)
+
+`register_symbol_library`, `register_footprint_library`, `list_symbol_libraries`
+and `list_footprint_libraries` moved from the `library` toolset to the new
+`library_tables`, together with the new `unregister_symbol_library` and
+`unregister_footprint_library`. `library` had grown past 20 tools. Load
+`library_tables` before calling them. Arguments and results are unchanged.
+
+## Unreleased: `rename_project` refuses a file that changed mid-rename (patch release)
+
+`rename_project` used to read each file it rewrites and write it back
+unconditionally. If KiCad or another writer saved one of them in between, the
+rename replaced that save with the older copy plus the new name, and reported
+success.
+
+It now reads every file before renaming any, and rewrites them in one journaled
+transaction that replaces a file only if it still holds what was read. If one
+changed, or KiCad opened one under its new name, nothing is rewritten, the
+renames are undone, and the call returns `conflict` naming that file under its
+old name. Retry the rename. As with other writes, a KiCad lock on a board
+returns `unsafe_file_fallback` rather than `conflict`.
+
+Three refusals now come before anything moves:
+
+- KiCad holds one of the files under its old name (a `~NAME.kicad_sch.lck` or
+  `~NAME.kicad_pcb.lck` beside it). Its next save would recreate the old name,
+  outside the renamed project. Close the project in KiCad first.
+- A file cannot be read.
+- A `.konnect-transaction-*.json` journal left by an earlier interrupted call
+  cannot be recovered. Use `konnect transaction status` to inspect it.
+
+When the outcome cannot be proven, the call returns
+`mutation_outcome_uncertain`. This happens when the rewrite fails part-way and
+the files cannot be restored (the `path` is the transaction's journal, and the
+files stay renamed), or when undoing the renames fails. A rewrite that fails
+part-way and can be restored leaves the project under its old name. Arguments
+are unchanged (#851).
+
+## Unreleased: `rename_project` covers the board and sheets in other folders (patch release)
+
+`rename_project` now rewrites two references it used to leave behind:
+
+- the board's `(sheetfile "NAME.kicad_sch")` entries, which footprints on the
+  root sheet carry. A nested sheet that happens to have the same filename is
+  told apart by the footprint's `path`;
+- `(project "NAME"` in every sheet the hierarchy reaches, whatever folder it is
+  in, including any other root under `top_level_sheets`. Before, only sheets
+  directly in the project folder were rewritten, and KiCad read the symbols on
+  the others as unannotated.
+
+It refuses, in the dry run too, when a reachable sheet cannot be read or
+parsed, since the sheets below it would be unknown. A sheet file that does not
+exist is listed in the new `missing_sheets` field instead. The board check is
+now the one other board edits use, so a board that KiCad reports open over IPC
+refuses the rename as well as one with a lock file.
+
+In the response, `content_rewrites` lists every file considered, with a count
+of 0 where nothing changed, as the dry run already did. `file` is relative to
+the project folder, so a sheet in a subfolder reads `sub/child.kicad_sch`. If
+only the containing folder could not be renamed, the call succeeds and
+`directory_error` says why.
+
+## Unreleased: sheet tools keep symbol instance paths to live sheets (patch release)
+
+`add_hierarchical_sheet` used to add a path to each symbol of a reused child
+file and never remove one. After `delete_sheet` and a re-add, the child kept a
+path naming the deleted sheet, and every later Konnect write to it was refused
+with `stale_target`. Linking a file now keys its symbols to exactly the sheets
+that place it in the project. Paths naming a sheet that no longer exists are
+dropped, but only when every sheet of the hierarchy can be read. Paths under
+another project name are kept.
+
+- `delete_sheet` drops the deleted sheet's path from a child file that other
+  sheets still place. It adds `unlinked_symbol_instances`, the number of
+  symbols it changed. A file nothing else places is left untouched.
+- `duplicate_sheet` keys the copy's symbols to the new sheet only, not also to
+  the source's sheets.
+- All three do the same for sheets nested in the file: placing or deleting a
+  file also re-keys the symbols of every sheet below it, and the counts of
+  changed symbols include them.
+- A sheet added inside a child sheet is keyed from the project root through
+  that sheet, as KiCad resolves it, rather than from the child file's own UUID.
+  `project_name` for `add_hierarchical_sheet` and `duplicate_sheet` now
+  defaults to the owning project's name, not the parent file's stem. A
+  different name is refused as `invalid_argument`, since symbols keyed to it
+  fail every later write. A child sheet placed more than once cannot take a
+  new sheet (`invalid_argument` on `schematic`). A sheet file in a project
+  folder that no project places is refused as `conflict`, because a sheet
+  added inside it would be keyed to no real hierarchy. Each refusal comes
+  before anything is written (#478).
+- `edit_sheet` with a `new_file` moves the instance paths too: the symbols below
+  the old file lose this sheet's paths, if other sheets still place it, and
+  those below the new file gain them. It adds `patched_symbol_instances`, and
+  `instances_not_updated` with the reason when the paths could not be worked out.
+- Sheets nested in a placed file get a page entry for each place, with a page
+  number no other sheet uses.
+- `edit_sheet`, `get_sheet_hierarchy` and `renumber_sheet_pages` default
+  `project_name` to the owning project's name. `renumber_sheet_pages` refuses a
+  sheet that is not a root (`invalid_argument` on `schematic`).
+- Only a project root receives the `sheet_instances` footer. A nested parent
+  no longer gets the root's page-1 entry written into it.
+## Unreleased: library symbols take Footprint, Description, keywords, filters and custom fields (minor release)
+
+`create_symbol` accepts five new optional arguments:
+
+- `footprint`
+- `description`
+- `keywords`, a space-separated string
+- `fp_filters`, an array of patterns
+- `fields`, custom fields such as `MPN` or `LCSC` as name: value, the same
+  shape `edit_schematic_component` takes
+
+Before, `create_symbol` always wrote an empty Footprint and Description and
+could write none of the others. Custom fields are written hidden, in name
+order. An empty `keywords` or `fp_filters` writes no property, as KiCad does. A
+custom field named after a mandatory field (in any case), or one with a `ki_`
+prefix, is refused as `invalid_argument`. Footprint, Description, keywords and
+filters have their own arguments, and `set_symbol_properties` does not change
+Reference, Value or Datasheet. `create_symbol` now also escapes `"` and `\` in
+field values. Before, a quote in `value` or `datasheet` produced a library that
+did not parse.
+
+The new tool `set_symbol_properties` (toolset `library`) changes the same
+fields on an existing symbol, named by `library_path` and `symbol_name`.
+
+- Only the fields passed change. An existing field keeps its position, size
+  and visibility.
+- A new field is written hidden, in KiCad's own field order.
+- An empty `keywords` or `fp_filters` removes that property.
+- On a KiCad 6/7 library, `description` replaces the `ki_description`
+  property, which is where KiCad reads it from in that format.
+- The response's `changes` gives `{"previous", "current"}` for each changed
+  field, keyed by KiCad's property name, with `null` for an absent property.
+- A call that changes nothing writes nothing.
+
+Refusals:
+
+- A file that changed after it was read is refused as `conflict`.
+- A symbol name defined twice is refused as `ambiguous_target`.
+- A file that is not a symbol library is a `handler_error`, like other paths
+  that exist but cannot be used.
+- When the file does not hold the edit on readback, the tool reports
+  `mutation_outcome_uncertain` (#892).
+## Unreleased: schematic edits keep the text they do not change (patch release)
+
+Tools that edit a schematic through the typed model used to write the whole file
+again: CRLF became LF, items were regrouped by kind, and attributes and
+`(xy …)` points were laid out differently. They now change only the text of the
+nodes that differ. An untouched file section keeps its bytes, and inserted text
+takes the file's line endings. No request or response changes.
+
+If an edit cannot be expressed on the existing text, such as one that reorders
+items, the whole file is still written from the model, with its line endings kept
+and a message on stderr.
+
+## Unreleased: `replace_component` always saves the new definition (patch release)
+
+On a sheet with Windows line endings and no `lib_symbols` section,
+`replace_component` reported success without saving the definition of the new
+symbol. Brackets in text could also put the definition in the wrong place, and a
+second replacement with the same symbol could embed it twice. The definition is
+now saved once in each of these cases. If a file has no place for it, the tool
+returns an error and writes nothing.
+## Unreleased: private fields are read by their own name (patch release)
+
+KiCad writes a field marked private as `(property private "Name" "Value" …)`.
+Konnect read such a field as one called `private` whose value was its name, lost
+the real value when it rewrote the symbol, and refused every edit of a component
+with two of them. The field is now reported and edited under its own name, and
+keeps its private mark. Setting it with `fields` or `add_component_annotation`
+updates it instead of adding a second field with the same name.
+## Unreleased: junction tools skip points already dotted (patch release)
+
+`add_junction` and `batch_add_junction` used to stack a second junction on a
+point that already had one. They now leave such a point alone. `add_junction`
+then answers `added_junction: null` with the point in
+`junction_already_present`, and writes nothing. `batch_add_junction` counts only
+new dots in `added`, and lists every point in either `junctions_added` or
+`junctions_already_present`. A position without a numeric `x` or `y` is refused
+before anything is written; it used to become a junction at 0.
+
+`add_wire` and `batch_add_wire` list the dots they inserted in
+`junctions_added`. Their existing fields are unchanged.
+
+## Unreleased: wiring tools touch only what they were asked to (patch release)
+
+- Tools that draw a wire (`add_wire`, `batch_add_wire`, `connect_to_net`,
+  `batch_connect_to_net`, `connect_pins`, `batch_connect_pins`) add junctions
+  only on the wire they draw. They also used to dot every undotted T elsewhere
+  on the sheet, which could join two nets.
+- `connect_to_net` lists its new dots in `junctions_added`, and
+  `batch_connect_to_net` does so for each pin that got a wire.
+- `add_no_connect` leaves a point alone that already has a flag. It then answers
+  `added_no_connect: null` with the point in `no_connect_already_present`.
+  `batch_add_no_connect` lists such points in `no_connects_already_present`.
+- `rotate_schematic_label` used to turn the first match when several labels of a
+  net shared the point. It now refuses with `ambiguous_target` and their UUIDs;
+  pass the new optional `uuid` to choose one.
+- `batch_rotate_labels` accepts `uuid` too. It counted labels it could not rotate
+  as rotated; they are now listed in `errors`, and the call fails if none could
+  be rotated.
+## Unreleased: `delete_sheet_pin` reports what it leaves unconnected (patch release)
+
+`delete_sheet_pin` still removes only the pin. Its result gains three fields:
+`dangling_wires`, the wires and buses whose end the pin held and that now end on
+nothing there; `unconnected_labels`, the labels that sat directly on the pin; and
+`child_sheet`, whose `has_matching_label` says whether the child still has a
+hierarchical label of that name. `has_matching_label` is null, with an `error`,
+when the child sheet could not be read.
+
 ## Unreleased: omitted rectangular symbol pin coordinates are distributed (patch release)
 
 `create_symbol` no longer places every coordinate-less rectangular-unit pin at
@@ -69,6 +279,24 @@ transport's JSON-RPC stream. Both are `/dev/null` (`NUL` on Windows). KiCad's
 stderr goes to an unnamed temporary file rather than a pipe, so that a KiCad
 with unsaved work outlives the server; it no longer appears in the server log
 (#764).
+
+## Unreleased: `list_schematic_labels` reports each label's `uuid` (patch release)
+
+Each entry in `list_schematic_labels`' `labels` array gains a `uuid` field
+holding the UUID KiCad wrote for that label, for net, global and hierarchical
+labels alike. Pass these to `batch_delete` to remove many labels in one call,
+as `list_schematic_wires`' UUIDs already allow for wires. The existing fields,
+including the `NetLabel`/`GlobalLabel`/`HierarchicalLabel` `type` values, are
+unchanged (#746).
+
+## Unreleased: `delete_schematic_net_label` chooses between stacked labels (patch release)
+
+`delete_schematic_net_label` accepts `uuid` and `label_type`. With `uuid`,
+`net`, `x` and `y` may be left out; any that are given must match that label.
+Calls with `net`, `x` and `y` work as before. When several labels still match,
+the refusal is now an `ambiguous_target` error whose `candidates` are their
+UUIDs, and its message names each label's type. The result gains `uuid`, and
+its `at` is the label's stored position.
 
 ## Unreleased: project-file writers refuse while KiCad holds the board (patch release)
 
@@ -2233,3 +2461,112 @@ open, falling back to the saved file otherwise. Scoring policy and every existin
 field are unchanged; the response adds `source`, either `"ipc"` or `"saved_file"`
 (matching `run_drc`'s own source-disclosure convention), so a caller can tell
 which board state was judged.
+
+## Unreleased: `run_design_review` keeps its response to 20,000 characters (minor release)
+
+`run_design_review` returned every finding, which on a 28-sheet design was
+124,119 characters: more than its client would accept, so no finding was
+visible.
+
+`design_review.findings` now holds the most serious findings that fit, still
+errors first, and is no longer guaranteed to be complete. A consumer that reads
+all of it must check the new `findings_page`:
+
+- `offset`, `returned`, `total`, `omitted`: what this response holds, out of the
+  findings at or above `severity_filter`.
+- `next_offset`: the `offset` of the next page, null on the last one.
+- `note`: the same in words, null when nothing was omitted.
+
+`status`, `verdict`, `errors`, `warnings`, `info`, `audits`, `coverage`, `drc`,
+`diagnostics` and `outcome` are always whole and mean what they did. Only
+`diagnostics`, the reasons for an `INCOMPLETE` verdict, can take the response past
+the limit; at least 4,000 characters are then kept for findings. A single finding
+larger than its room is still returned, alone.
+
+Also new:
+
+- `findings_by_rule`: `audit`, `rule`, `severity` and `count` for every finding,
+  before `severity_filter`, like the severity totals.
+- `rule` on each `audit_*` and `check_bom_health` finding: a stable identifier.
+- Optional arguments `offset`, `limit` and `output`. `output` writes the whole
+  report as JSON and is described by `report_file`; a failed write is reported
+  there and does not discard the review. KiCAD design files are refused.
+
+Each page reruns the review, DRC included. Prefer `output` for large designs.
+
+## Unreleased: schematic audits follow nets across sheets (minor release)
+
+With `schematic_scope: "hierarchy"`, and in `run_design_review`,
+`audit_power_rails`, `audit_decoupling` and `audit_connections` now join nets
+across sheets through global labels, global power symbols and sheet pins. Each
+sheet used to be judged alone, so a sheet that only passed a rail through was
+reported as an undecoupled rail.
+
+- `audit_power_rails` reports one finding per rail, on the first sheet that draws
+  it. `power_nets` lists each rail once instead of once per sheet, and the new
+  `rails` gives its names and `sheet_instance_paths`.
+- `audit_connections` finds pull-ups on other sheets. A pin with a reset and a
+  data function, such as `~{HOLD}/~{RESET}/IO3`, is not reported when its net name
+  or the pin at the other end shows a data line. It is listed with the reason in
+  the new `pins_not_treated_as_reset`; `run_design_review` gives the count. With
+  no such evidence the finding stays, as `info`.
+- `audit_decoupling` adds `power_pin_nets`: the capacitors and capacitance on each
+  power net. New findings, by `rule`:
+
+  | `rule` | Severity | Meaning |
+  |---|---|---|
+  | `power_pin_no_decoupling` | error | no capacitor on the net, as before |
+  | `power_pin_decoupled_on_other_sheet` | warning | was an error |
+  | `decoupling_below_100nf` | warning | was not reported |
+  | `no_single_100nf_capacitor` | info | several small capacitors add up to 100 nF |
+  | `decoupling_value_unreadable` | info | under 100 nF as far as values can be read |
+
+  `pass_count` leaves out pins with an error or a warning, so it can be lower
+  than before.
+
+Buses are followed by the names of their members. When nothing was found on a net
+that goes through a bus to a sheet that was not read, the finding is lowered to
+`info` and says so. When a sheet
+could not be read, errors of that kind become warnings and warnings become
+`info`; `diagnostics` still names the sheet.
+
+In `run_design_review`, a finding repeated by several uses of one sheet file is
+listed once with `sheet_instances`.
+
+The capacitance check also applies to the default file scope. Otherwise file
+scope still sees one sheet and gives the same answers as before.
+
+## Unreleased: connectivity checks state their scope and can cover the hierarchy (minor release)
+
+`find_orphan_items`, `find_shorted_nets` and `find_single_pin_nets` read one file
+and did not say so, so a clean root sheet looked like a clean design. They now
+take `schematic_scope` (`"file"`, the default, or `"hierarchy"`) as the audits do.
+
+Every response adds `schematic_scope`, `status`, `coverage` and `diagnostics`.
+
+- File scope adds `child_sheets_not_checked`, the name and file of each sheet the
+  file places, and a `note` when there are any.
+- Hierarchy scope adds `sheets_checked`, and `source` and `sheet_instance_path` on
+  each item. `status` is `partial` when a sheet could not be read. A sheet used
+  twice is checked twice.
+- `find_shorted_nets` in hierarchy scope also reports two global names joined
+  through sheet pins, with `across_sheets` and `sheet_instance_paths`. Different
+  names on the two sides of a sheet pin are not a short.
+- `find_single_pin_nets` in hierarchy scope counts pins over the joined net and
+  lists each net once, with `sheet_instance_paths`.
+
+**`find_single_pin_nets` reports fewer nets in both scopes.** Buses are
+followed by the names of their members, with or without a drawn bus entry, as
+KiCad does: `D[0..7]`, `I2C1{SDA SCL}` and the project's bus aliases. A net that
+goes through a bus to a sheet that was not checked is not in `nets` or
+`single_pin_net_count`; when fewer than two pins were found it is in the new
+`bus_connected_nets`. A label that names a bus is no longer reported as a net
+without pins.
+
+**`find_orphan_items` judges stacked labels as KiCad's ERC does.** A label at the
+same point as another label is connected to it. A global or hierarchical label is
+then a `floating_label` only when its net reaches no pin. A local label is one when
+its net has no pin on the same sheet, unless the net passes through the sheet to a
+child sheet. Each `floating_label` adds `label_kind`, since the two labels share a
+point and often a name. A label that names a bus is not floating either: it joins its
+members by name.
