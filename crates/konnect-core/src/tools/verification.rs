@@ -847,7 +847,7 @@ async fn handle_check_kicad_ui(
         Ok(timeout) => timeout,
         Err(error) => return Ok(error),
     };
-    let addr = ctx.config.ipc_address.clone();
+    let addr = ctx.ipc_address();
     let started = std::time::Instant::now();
     let check = async move {
         let process_detected = task::spawn_blocking(is_kicad_running).await?;
@@ -935,7 +935,18 @@ async fn handle_launch_kicad_ui(
         cmd.arg(project);
     }
 
-    let mut kicad = match super::launch::spawn_independent(cmd, "KiCAD") {
+    // A server that found no KiCad when it started has no address to ask, so
+    // it looks where the new process listens. A KiCad that answers already is
+    // another one.
+    let configured = ctx.ipc_address();
+    let search = wait_ready && configured.trim().is_empty();
+    let occupied = if search {
+        ctx.board_editors.occupied_endpoints().await
+    } else {
+        Vec::new()
+    };
+
+    let mut kicad = match super::launch::spawn(cmd, "KiCAD") {
         Ok(kicad) => kicad,
         Err(e) => {
             return Ok(CallToolResult::error(format!(
@@ -957,28 +968,41 @@ async fn handle_launch_kicad_ui(
 
     // Poll IPC until responsive or timeout. A KiCad that exited will never
     // answer, so its exit ends the wait, even while a ping is in flight.
-    let addr = ctx.config.ipc_address.clone();
+    let pid = kicad.id();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
     loop {
         if let Err(message) = kicad.watch(KICAD_IPC_POLL).await {
             return Ok(CallToolResult::error(message));
         }
-        let addr2 = addr.clone();
+        let configured = configured.clone();
+        let own = pid
+            .filter(|_| search)
+            .map(|pid| ctx.board_editors.endpoints_of_process(pid, &occupied));
         let ping = task::spawn_blocking(move || {
-            konnect_ipc::client::KiCadIpcClient::new(&addr2)
-                .ping()
-                .unwrap_or(false)
+            own.map_or_else(|| vec![configured], |own| own())
+                .into_iter()
+                .find(|address| {
+                    konnect_ipc::client::KiCadIpcClient::new(address)
+                        .ping()
+                        .unwrap_or(false)
+                })
         });
-        let ok = tokio::select! {
-            ok = ping => ok.unwrap_or(false),
+        let answered = tokio::select! {
+            answered = ping => answered.unwrap_or(None),
             message = kicad.exited() => return Ok(CallToolResult::error(message)),
         };
 
-        if ok {
+        if let Some(addr) = answered {
+            // It may have gone while its last answer was on the way.
+            if let Err(message) = kicad.watch(std::time::Duration::ZERO).await {
+                return Ok(CallToolResult::error(message));
+            }
+            if search {
+                ctx.board_editors.use_launched(&addr);
+            }
             let board = args["project"]
                 .as_str()
                 .map(|project| Path::new(project).with_extension("kicad_pcb"));
-            let addr = addr.clone();
             let board_ready = task::spawn_blocking(move || board_answers(&addr, board))
                 .await
                 .unwrap_or(false);

@@ -6,11 +6,8 @@
 //! moment later, so the caller watches it before reporting a launch (#702,
 //! #764).
 
-use std::collections::VecDeque;
 use std::process::Stdio;
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::io::AsyncBufReadExt;
 
 /// How long an application must stay up before it counts as launched. One
 /// that cannot open a window exits well inside this (#702, #764).
@@ -22,84 +19,25 @@ const STDERR_TAIL_LINES: usize = 20;
 const STDERR_LINE_CHARS: usize = 500;
 
 /// How long to wait for the rest of a dead application's stderr. A process it
-/// started, such as a `kicad-cli` render, can hold the pipe open after it exits.
+/// started, such as a `kicad-cli` render, can still be writing after it exits.
 const STDERR_DRAIN: Duration = Duration::from_millis(500);
 
 /// A spawned application, watched until the caller decides it is up.
 pub(crate) struct Launch {
     name: &'static str,
     child: tokio::process::Child,
-    stderr: Stderr,
+    /// An unnamed temporary file, read only once the application is gone.
+    stderr: std::fs::File,
 }
 
-/// Where an application's stderr goes.
-enum Stderr {
-    /// Through a pipe this server reads and logs.
-    Forwarded {
-        tail: Arc<Mutex<VecDeque<String>>>,
-        forwarder: Option<tokio::task::JoinHandle<()>>,
-    },
-    /// Into an unnamed temporary file, read only once the application is gone.
-    File(std::fs::File),
-}
-
-/// Spawns `cmd` as `name`, sending each stderr line to `log`.
+/// Spawns `cmd` as `name`, as an application that survives this server.
 ///
 /// stdin and stdout carry the stdio transport's JSON-RPC stream, so the
-/// application must not hold them. Not `kill_on_drop`: it outlives the call.
-pub(crate) fn spawn(
-    mut cmd: std::process::Command,
-    name: &'static str,
-    log: fn(&str),
-) -> std::io::Result<Launch> {
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
-    let mut child = tokio::process::Command::from(cmd).spawn()?;
-
-    let tail = Arc::new(Mutex::new(VecDeque::new()));
-    let forwarder = child.stderr.take().map(|stderr| {
-        let tail = Arc::clone(&tail);
-        tokio::spawn(async move {
-            let mut lines = tokio::io::BufReader::new(stderr).split(b'\n');
-            while let Ok(Some(line)) = lines.next_segment().await {
-                let line = String::from_utf8_lossy(&line);
-                let line = line.trim_end();
-                if line.is_empty() {
-                    continue;
-                }
-                log(line);
-                // Once the caller has returned, nobody reads the tail.
-                if Arc::strong_count(&tail) == 1 {
-                    continue;
-                }
-                if let Ok(mut tail) = tail.lock() {
-                    if tail.len() == STDERR_TAIL_LINES {
-                        tail.pop_front();
-                    }
-                    tail.push_back(line.chars().take(STDERR_LINE_CHARS).collect::<String>());
-                }
-            }
-        })
-    });
-
-    Ok(Launch {
-        name,
-        child,
-        stderr: Stderr::Forwarded { tail, forwarder },
-    })
-}
-
-/// Spawns `cmd` as `name` for an application that must survive this server.
-///
-/// [`spawn`] reads stderr through a pipe, and a pipe whose reader has exited
-/// kills whoever writes to it next. KiCad can hold unsaved work, so it gets a
-/// file instead, and on Unix its own process group, so that a signal sent to
-/// the server's group does not reach it.
-pub(crate) fn spawn_independent(
-    mut cmd: std::process::Command,
-    name: &'static str,
-) -> std::io::Result<Launch> {
+/// application must not hold them. Its stderr goes to a file, because a pipe
+/// whose reader has exited can end whoever writes to it next, and KiCad may
+/// hold unsaved work. On Unix it gets its own process group, so that a signal
+/// sent to the server's group does not reach it.
+pub(crate) fn spawn(mut cmd: std::process::Command, name: &'static str) -> std::io::Result<Launch> {
     let stderr = tempfile::tempfile()?;
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -110,12 +48,11 @@ pub(crate) fn spawn_independent(
     Ok(Launch {
         name,
         child,
-        stderr: Stderr::File(stderr),
+        stderr,
     })
 }
 
-/// The last lines of a finished application's stderr file, cut as the
-/// forwarder cuts them.
+/// The last lines of a finished application's stderr file.
 fn file_tail(file: &mut std::fs::File) -> String {
     use std::io::{Read, Seek, SeekFrom};
     // Every quoted line at its longest in four-byte characters fits in this.
@@ -150,29 +87,25 @@ impl Launch {
     /// Waits up to `window` for the application to exit. `Ok` means it is
     /// still running; an exit is reported with its status and stderr tail.
     pub(crate) async fn watch(&mut self, window: Duration) -> Result<(), String> {
-        match tokio::time::timeout(window, self.exited()).await {
+        match tokio::time::timeout(window, self.child.wait()).await {
             Err(_still_running) => Ok(()),
-            Ok(message) => Err(message),
+            Ok(status) => Err(self.describe_exit(status).await),
         }
     }
 
     /// Waits for the application to exit and describes the exit.
     pub(crate) async fn exited(&mut self) -> String {
-        let status = match self.child.wait().await {
+        let status = self.child.wait().await;
+        self.describe_exit(status).await
+    }
+
+    async fn describe_exit(&mut self, status: std::io::Result<std::process::ExitStatus>) -> String {
+        let status = match status {
             Ok(status) => status,
             Err(e) => return format!("Failed to check the {} process: {e}", self.name),
         };
-        let tail = match &mut self.stderr {
-            Stderr::Forwarded { tail, forwarder } => {
-                if let Some(forwarder) = forwarder.take() {
-                    let _ = tokio::time::timeout(STDERR_DRAIN, forwarder).await;
-                }
-                tail.lock()
-                    .map(|mut tail| tail.make_contiguous().join("\n"))
-                    .unwrap_or_default()
-            }
-            Stderr::File(file) => file_tail(file),
-        };
+        tokio::time::sleep(STDERR_DRAIN).await;
+        let tail = file_tail(&mut self.stderr);
         let name = self.name;
         if tail.is_empty() {
             format!("{name} exited during startup ({status}) with no stderr output.")
@@ -195,7 +128,7 @@ mod tests {
 
     /// Spawns `script` and watches it for long enough that any exit counts.
     async fn launch(script: &str) -> Result<(), String> {
-        spawn(sh(script), "Test app", |_| {})
+        spawn(sh(script), "Test app")
             .expect("sh spawns")
             .watch(Duration::from_secs(10))
             .await
@@ -267,19 +200,30 @@ mod tests {
 
     #[tokio::test]
     async fn an_app_still_running_after_the_window_is_launched() {
-        spawn(sh("sleep 3"), "Test app", |_| {})
+        spawn(sh("sleep 3"), "Test app")
             .expect("sh spawns")
             .watch(Duration::from_millis(200))
             .await
             .expect("an app that outlives the window is up");
     }
 
+    /// Collecting the last of stderr takes time of its own, which must not
+    /// make an exit near the end of the window look like a running app.
+    #[tokio::test]
+    async fn an_exit_late_in_the_window_is_still_a_failed_launch() {
+        let err = spawn(sh("sleep 0.3; echo gone >&2; exit 3"), "Test app")
+            .expect("sh spawns")
+            .watch(Duration::from_millis(600))
+            .await
+            .unwrap_err();
+        assert!(err.ends_with("gone"), "{err}");
+    }
+
     /// The IPC wait watches in short windows; an exit between two of them
     /// must still be seen.
     #[tokio::test]
     async fn an_exit_after_an_earlier_window_is_still_reported() {
-        let mut app =
-            spawn(sh("sleep 0.3; echo gone >&2; exit 3"), "Test app", |_| {}).expect("sh spawns");
+        let mut app = spawn(sh("sleep 0.3; echo gone >&2; exit 3"), "Test app").expect("sh spawns");
         app.watch(Duration::from_millis(50))
             .await
             .expect("still starting");
@@ -287,33 +231,18 @@ mod tests {
         assert!(err.contains('3') && err.ends_with("gone"), "{err}");
     }
 
-    #[tokio::test]
-    async fn an_independent_app_that_exits_is_quoted_the_same_way() {
-        let err = spawn_independent(
-            sh("i=1; while [ $i -le 30 ]; do echo line$i >&2; i=$((i+1)); done; exit 7"),
-            "Test app",
-        )
-        .expect("sh spawns")
-        .watch(Duration::from_secs(10))
-        .await
-        .unwrap_err();
-        assert!(err.contains('7'), "exit status missing: {err}");
-        assert!(err.contains("line11\n") && err.ends_with("line30"), "{err}");
-        assert!(!err.contains("line10\n"), "{err}");
-    }
-
     /// The MCP client can restart the server at any time, and a KiCad it
     /// launched may hold unsaved work. Writing to a pipe nobody reads any more
     /// would kill it.
     #[test]
-    fn an_independent_app_survives_the_server_and_can_still_write_stderr() {
+    fn an_app_survives_the_server_and_can_still_write_stderr() {
         let dir = tempfile::tempdir().unwrap();
         let alive = dir.path().join("alive");
         let mut cmd = sh("sleep 0.5; echo warning >&2; echo more >&2; : > \"$ALIVE\"");
         cmd.env("ALIVE", &alive);
         let server = tokio::runtime::Runtime::new().unwrap();
         server.block_on(async {
-            spawn_independent(cmd, "Test app").expect("sh spawns");
+            spawn(cmd, "Test app").expect("sh spawns");
         });
         drop(server);
         let deadline = std::time::Instant::now() + Duration::from_secs(10);

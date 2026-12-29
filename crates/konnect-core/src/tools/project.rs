@@ -317,7 +317,7 @@ async fn handle_open_project(
     };
     let ipc_address = match &requested {
         Some((_, board)) => ctx.ipc_address_for(board),
-        None => ctx.config.ipc_address.clone(),
+        None => ctx.ipc_address(),
     };
     let ipc = konnect_ipc::KiCadIpcClient::new(&ipc_address);
     let ping = ipc.ping_outcome();
@@ -441,7 +441,7 @@ async fn handle_save_project(
             )),
         });
     }
-    let ipc = konnect_ipc::KiCadIpcClient::new(&ctx.config.ipc_address);
+    let ipc = konnect_ipc::KiCadIpcClient::new(ctx.ipc_address());
     ipc.save_board()?;
     Ok(CallToolResult::text("Board saved successfully."))
 }
@@ -623,12 +623,8 @@ async fn handle_open_viewer(
 /// Spawns the viewer and watches it for `window`. An exit inside the window
 /// is a failed launch, reported with the exit status and stderr tail.
 async fn launch_viewer(cmd: std::process::Command, window: Duration) -> Result<(), String> {
-    let mut viewer = super::launch::spawn(
-        cmd,
-        "Schematic viewer",
-        |line| tracing::warn!(target: "schematic_viewer", "{line}"),
-    )
-    .map_err(|e| format!("Failed to launch viewer: {e}"))?;
+    let mut viewer = super::launch::spawn(cmd, "Schematic viewer")
+        .map_err(|e| format!("Failed to launch viewer: {e}"))?;
     viewer.watch(window).await
 }
 
@@ -2261,6 +2257,30 @@ mod viewer_launch_tests {
                 && err.ends_with("Failed to initialize gtk backend!"),
             "{err}"
         );
+    }
+
+    /// The viewer's window toolkit prints some messages with `eprintln!`, on
+    /// Linux for instance for a key it does not know. That panics once nobody
+    /// reads the pipe, and took the viewer down after the server had exited.
+    #[test]
+    fn a_viewer_outlives_the_server_and_can_still_write_stderr() {
+        let dir = tempfile::tempdir().unwrap();
+        let alive = dir.path().join("alive");
+        let mut cmd = sh("sleep 1; echo unknown key >&2; echo more >&2; : > \"$ALIVE\"");
+        cmd.env("ALIVE", &alive);
+        let server = tokio::runtime::Runtime::new().unwrap();
+        server
+            .block_on(launch_viewer(cmd, Duration::from_millis(200)))
+            .unwrap();
+        drop(server);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !alive.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the viewer died with the server"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 
     #[tokio::test]

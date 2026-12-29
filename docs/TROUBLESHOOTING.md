@@ -120,7 +120,12 @@ first, or restart the Konnect server (in most clients, reconnect the MCP
 server) once KiCad is up — or set `ipc_address` explicitly, which never depends
 on ordering.
 
-`launch_kicad_ui` with `board` is the exception. It looks again, across every
+`launch_kicad_ui` is the exception. When no address was resolved at startup, it
+finds the endpoint of the KiCad it starts (with `wait_ready`, the default), and
+tools that take no board path then use that endpoint for as long as that KiCad
+runs. An address that was resolved at startup is never replaced.
+
+With `board`, it looks again whatever was resolved, across every
 KiCad endpoint of this user, and tools that take that board's path then use the
 endpoint its editor answered at. KiCad gives the default path to whichever
 window started first; a PCB editor started beside the project manager listens on

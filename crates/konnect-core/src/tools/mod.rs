@@ -315,12 +315,24 @@ impl ToolContext {
         }
     }
 
+    /// The IPC endpoint for a request that names no board: the configured one
+    /// or, for a server that found no KiCad when it started, that of the KiCad
+    /// `launch_kicad_ui` started. Blank when there is neither.
+    pub(crate) fn ipc_address(&self) -> String {
+        if self.config.ipc_address.trim().is_empty() {
+            if let Some(launched) = self.board_editors.launched_endpoint() {
+                return launched;
+            }
+        }
+        self.config.ipc_address.clone()
+    }
+
     /// The IPC endpoint to ask about `board`: the one `launch_kicad_ui` found
-    /// its editor at, else the configured one.
+    /// its editor at, else the one for any other request.
     pub(crate) fn ipc_address_for(&self, board: &std::path::Path) -> String {
         self.board_editors
             .endpoint_of(board)
-            .unwrap_or_else(|| self.config.ipc_address.clone())
+            .unwrap_or_else(|| self.ipc_address())
     }
 
     /// Attach the startup configuration decision. Separate from the constructors

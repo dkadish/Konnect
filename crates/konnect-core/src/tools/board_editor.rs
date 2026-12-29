@@ -79,6 +79,9 @@ pub(crate) struct BoardEditors {
     /// Board -> the endpoint its editor answered at, when that is not the
     /// configured one.
     endpoints: Mutex<HashMap<PathBuf, String>>,
+    /// The endpoint of the KiCad that `launch_kicad_ui` started, for a server
+    /// that has none configured. It never replaces a configured one.
+    launched: Mutex<Option<String>>,
     /// Held for a whole [`open_board`] call, so two calls cannot both decide
     /// that a board needs an editor.
     started: tokio::sync::Mutex<HashMap<PathBuf, Started>>,
@@ -95,6 +98,56 @@ impl BoardEditors {
             return None;
         }
         Some(endpoint)
+    }
+
+    /// Where the KiCad started for a server without an endpoint answers, while
+    /// it can still be there.
+    pub(crate) fn launched_endpoint(&self) -> Option<String> {
+        let mut launched = self.launched.lock().expect("launched endpoint poisoned");
+        if launched
+            .as_deref()
+            .is_some_and(konnect_ipc::ipc_address_owner_exited)
+        {
+            *launched = None;
+        }
+        launched.clone()
+    }
+
+    pub(crate) fn use_launched(&self, endpoint: &str) {
+        *self.launched.lock().expect("launched endpoint poisoned") = Some(endpoint.to_string());
+    }
+
+    /// The endpoints at which some KiCad answers now. One that is about to be
+    /// started will not be found at any of them.
+    pub(crate) async fn occupied_endpoints(&self) -> Vec<String> {
+        let host = Arc::clone(&self.host);
+        tokio::task::spawn_blocking(move || {
+            // Any absolute path nobody has open: only whether it answers counts.
+            let any = std::env::temp_dir().join("konnect-no-such-board.kicad_pcb");
+            let mut endpoints = (host.endpoints)();
+            endpoints.retain(|endpoint| {
+                let probe = KiCadIpcClient::new(endpoint).probe_board(&any, PROBE_TIMEOUT);
+                !matches!(probe, BoardProbe::Unreachable(_))
+            });
+            endpoints
+        })
+        .await
+        .unwrap_or_default()
+    }
+
+    /// Where the process `pid` may be listening now, except at `occupied`.
+    pub(crate) fn endpoints_of_process(
+        &self,
+        pid: u32,
+        occupied: &[String],
+    ) -> impl FnOnce() -> Vec<String> + Send + 'static {
+        let host = Arc::clone(&self.host);
+        let occupied = occupied.to_vec();
+        move || {
+            let mut endpoints = (host.process_endpoints)(pid);
+            endpoints.retain(|endpoint| !occupied.contains(endpoint));
+            endpoints
+        }
     }
 
     fn bind(&self, board: &Path, endpoint: &str, configured: &str) {
@@ -203,7 +256,7 @@ pub(crate) async fn open_board(
         Err(refusal) => return refusal,
     };
     let editors = &ctx.board_editors;
-    let configured = ctx.config.ipc_address.clone();
+    let configured = ctx.ipc_address();
     let deadline = Instant::now() + timeout;
     let mut started = editors.started.lock().await;
     let key = board_key(&board);
@@ -382,7 +435,7 @@ fn start_editor(ctx: &ToolContext, board: &Path) -> Result<Started, CallToolResu
             binary.display()
         ))
     };
-    let mut editor = launch::spawn_independent(command, "The KiCad PCB editor")
+    let mut editor = launch::spawn(command, "The KiCad PCB editor")
         .map_err(|error| failed(error.to_string()))?;
     let pid = editor
         .id()
@@ -596,6 +649,66 @@ mod tests {
         assert_eq!(again["already_open"], true, "{again}");
         assert_eq!(again["launched"], false);
         assert_eq!(desk.starts(), 1, "nothing is launched twice");
+    }
+
+    /// Calls a verification tool, with `/bin/sh` as KiCad.
+    async fn call(ctx: &Arc<ToolContext>, tool: &str, args: serde_json::Value) -> CallToolResult {
+        let tool = crate::tools::verification::tools()
+            .into_iter()
+            .find(|definition| definition.name == tool)
+            .unwrap();
+        (tool.handler)(&args, Arc::clone(ctx)).await.unwrap()
+    }
+
+    /// A server that found no KiCad when it started, and a project script that
+    /// keeps the fake KiCad running.
+    fn unresolved(desk: &Desk, host: Host) -> (Arc<ToolContext>, serde_json::Value) {
+        let mut ctx = desk.context("", host);
+        ctx.config.kicad_binary = "/bin/sh".to_string();
+        let project = desk.board.display().to_string();
+        (
+            Arc::new(ctx),
+            json!({ "project": project, "timeout_seconds": 5 }),
+        )
+    }
+
+    /// An MCP client usually starts the server before anyone opens KiCad. The
+    /// wait used to ping the empty address until it timed out.
+    #[tokio::test]
+    async fn a_kicad_launched_by_a_server_that_had_no_endpoint_is_found_and_used() {
+        let desk = Desk::new("sleep 7");
+        let manager = spawn_project_manager();
+        let (ctx, args) = unresolved(&desk, editor_at(manager.address()));
+
+        let launched = body(&call(&ctx, "launch_kicad_ui", args).await);
+
+        assert_eq!(launched["ipc_ready"], true, "{launched}");
+        assert_eq!(launched["board_ready"], false, "{launched}");
+        // Ready means that the tools that name no board can reach it too.
+        let health = body(&call(&ctx, "check_kicad_ui", json!({})).await);
+        assert_eq!(health["ipc_responsive"], true, "{health}");
+    }
+
+    /// The default socket may belong to a KiCad that was there before. Its
+    /// answer says nothing about the one that was just started.
+    #[tokio::test]
+    async fn another_kicads_answer_does_not_make_the_launched_one_ready() {
+        let desk = Desk::new("sleep 7");
+        let other = spawn_project_manager();
+        let address = other.address().to_string();
+        let host = Host {
+            endpoints: Box::new(move || vec![address.clone()]),
+            ..editor_at(other.address())
+        };
+        let (ctx, mut args) = unresolved(&desk, host);
+        args["timeout_seconds"] = json!(1);
+
+        let launched = body(&call(&ctx, "launch_kicad_ui", args).await);
+
+        assert_eq!(launched["launched"], true, "{launched}");
+        assert_eq!(launched["ipc_ready"], false, "{launched}");
+        let health = body(&call(&ctx, "check_kicad_ui", json!({})).await);
+        assert_eq!(health["ipc_responsive"], false, "{health}");
     }
 
     #[tokio::test]
