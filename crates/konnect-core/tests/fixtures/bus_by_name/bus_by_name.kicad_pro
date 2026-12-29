@@ -1,0 +1,14 @@
+{
+  "meta": {
+    "filename": "bus_by_name.kicad_pro",
+    "version": 3
+  },
+  "schematic": {
+    "bus_aliases": {
+      "SPI": [
+        "CK",
+        "CS[0..1]"
+      ]
+    }
+  }
+}
