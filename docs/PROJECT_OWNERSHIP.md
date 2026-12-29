@@ -6,6 +6,12 @@ resolver serves symbol placement, library resolution, and ERC root detection.
 Relative target paths are anchored at the process working directory before
 walking ancestors, so the same saved hierarchy remains discoverable.
 
+A project's root sheets are the schematic named after the `.kicad_pro` and any
+other file KiCad 10 lists under its `schematic.top_level_sheets`. A sheet below
+any of them belongs to the project, and a sheet placed under several has the
+paths of all of them. A listed file that does not exist places nothing and is
+ignored; one that exists but cannot be read counts as an unreadable candidate.
+
 ## Behavior
 
 | Observed saved state | Result |

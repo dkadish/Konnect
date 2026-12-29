@@ -11,6 +11,9 @@
 
 use crate::mcp::{error::ToolErrorKind, protocol::CallToolResult};
 use crate::tool;
+use crate::tools::sheet_files::{
+    journal_folder, resolve, rewrite_board_sheetfiles, RenameSet, SheetHierarchy,
+};
 use crate::tools::{get_path, invalid_arg, opt_str, require_str, ToolContext, ToolDef};
 use konnect_sexp::{commit_file_transaction, FileTransition, SexpError};
 use serde_json::json;
@@ -70,7 +73,8 @@ pub fn tools() -> Vec<ToolDef> {
         tool!(
             "rename_project",
             "Rename a KiCAD project: renames the .kicad_pro/.kicad_sch/.kicad_pcb/.kicad_prl \
-             files and rewrites the internal references that carry the old name. Renaming the \
+             files and rewrites the internal references that carry the old name: in every \
+             sheet of the hierarchy, whatever folder it is in, and in the board. Renaming the \
              files alone is NOT enough — every symbol instance stores (project \"name\"), and \
              a mismatch there makes KiCAD treat the design as unannotated, losing every \
              reference designator. Equivalent to eeschema's File > Save As. Use dry_run first.",
@@ -1344,7 +1348,7 @@ fn rewrite_project_references(text: &str, old: &str, new: &str, sexp: bool) -> (
 
 async fn handle_rename_project(
     args: &serde_json::Value,
-    _ctx: &ToolContext,
+    ctx: &ToolContext,
 ) -> anyhow::Result<CallToolResult> {
     let pro_path = get_path(args, "project")?;
     let new_name = match require_str(args, "new_name") {
@@ -1416,106 +1420,137 @@ async fn handle_rename_project(
 
     // Rewriting content is what keeps annotations attached: each symbol
     // instance in the schematic stores `(project "NAME"`, and the .kicad_pro
-    // and .kicad_prl embed their own filenames.
-    let mut rewritten = Vec::new();
+    // and .kicad_prl embed their own filenames. A hierarchical design keeps
+    // that key in every sheet file, and the children are never renamed, so
+    // rewriting only the root would de-annotate them. The hierarchy finds them
+    // in any folder; a loose sheet beside the project is covered as well.
     if !dry_run {
-        // Rename the set, undoing what landed if one fails: a half-renamed
-        // project is one KiCad cannot open at all.
-        let mut done: Vec<(&std::path::PathBuf, &std::path::PathBuf)> = Vec::new();
-        for (from, to) in &planned_files {
-            if let Err(e) = std::fs::rename(from, to) {
-                for (undo_from, undo_to) in done.iter().rev() {
-                    let _ = std::fs::rename(undo_to, undo_from);
-                }
-                return Ok(CallToolResult::error(format!(
-                    "Rename failed on {} ({e}); rolled back, nothing was changed.",
-                    to.display()
-                )));
-            }
-            done.push((from, to));
+        // Settle a journal an earlier call left before anything is read or
+        // moved: one naming an old path would fail against the renamed set.
+        konnect_sexp::recover_file_transactions(&dir)?;
+    }
+    let hierarchy = SheetHierarchy::read(&pro_path)?;
+    let project_dir = resolve(&dir);
+    let sources: Vec<PathBuf> = planned_files.iter().map(|(from, _)| from.clone()).collect();
+    let mut targets = planned_files.clone();
+    let mut known: Vec<PathBuf> = sources.iter().map(|path| resolve(path)).collect();
+    for sheet in sibling_sheets(&dir, &sources)
+        .into_iter()
+        .chain(hierarchy.files.keys().cloned())
+    {
+        let resolved = resolve(&sheet);
+        if !known.contains(&resolved) {
+            known.push(resolved);
+            targets.push((sheet.clone(), sheet));
         }
-        // The renamed set plus every child sheet: a hierarchical design keeps
-        // `(project "NAME"` in each sheet file, and the children are never
-        // renamed, so rewriting only the root would de-annotate them.
-        let renamed: Vec<std::path::PathBuf> =
-            planned_files.iter().map(|(_, to)| to.clone()).collect();
-        let mut to_rewrite = renamed.clone();
-        to_rewrite.extend(sibling_sheets(&dir, &renamed));
+    }
+    let journal_dir = journal_folder(&dir, targets.iter().map(|(source, _)| source.as_path()));
 
-        for target in &to_rewrite {
-            let sexp = matches!(
-                target.extension().and_then(|s| s.to_str()),
-                Some("kicad_sch" | "kicad_pcb")
-            );
-            let text = std::fs::read_to_string(target)?;
-            let (updated, hits) = rewrite_project_references(&text, &old_name, &new_name, sexp);
-            if hits > 0 {
-                konnect_sexp::writer::write_atomic(target, &updated)?;
-                rewritten.push(json!({
-                    "file": target.file_name().and_then(|s| s.to_str()).unwrap_or_default(),
-                    "references_updated": hits,
-                }));
+    if !dry_run {
+        // KiCad locks a document under the name it opened. Once the files
+        // move, its next save recreates the old name and is lost to the
+        // renamed project, so its lock is checked while that name still holds.
+        for (source, _) in &targets {
+            konnect_sexp::writer::ensure_kicad_design_document_is_closed(source)?;
+        }
+        let board = dir.join(format!("{old_name}.kicad_pcb"));
+        if board.exists() {
+            if let Some(refusal) = crate::tools::pcb_board::refuse_if_board_open_in_kicad(
+                ctx,
+                &board,
+                "project rename",
+            )
+            .await?
+            {
+                return Ok(refusal);
             }
-        }
-    } else {
-        let sources: Vec<std::path::PathBuf> =
-            planned_files.iter().map(|(from, _)| from.clone()).collect();
-        let mut previewed: Vec<(std::path::PathBuf, String)> = planned_files
-            .iter()
-            .map(|(from, to)| {
-                (
-                    from.clone(),
-                    to.file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or_default()
-                        .to_string(),
-                )
-            })
-            .collect();
-        // Child sheets keep their names, so the reported name is their own.
-        for sheet in sibling_sheets(&dir, &sources) {
-            let name = sheet
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or_default()
-                .to_string();
-            previewed.push((sheet, name));
-        }
-
-        for (source, reported_name) in &previewed {
-            let sexp = matches!(
-                source.extension().and_then(|s| s.to_str()),
-                Some("kicad_sch" | "kicad_pcb")
-            );
-            let text = std::fs::read_to_string(source).unwrap_or_default();
-            let (_, hits) = rewrite_project_references(&text, &old_name, &new_name, sexp);
-            rewritten.push(json!({
-                "file": reported_name,
-                "references_updated": hits,
-            }));
         }
     }
 
-    // The auto-backup folder is named after the project too.
+    // Every file is read before anything moves, and each is replaced below
+    // only if it still holds what was read here (#851).
+    let old_root = format!("{old_name}.kicad_sch");
+    let new_root = format!("{new_name}.kicad_sch");
+    let mut rewritten = Vec::new();
+    let mut transitions = Vec::new();
+    for (source, target) in &targets {
+        let extension = source.extension().and_then(|s| s.to_str());
+        let sexp = matches!(extension, Some("kicad_sch" | "kicad_pcb"));
+        let text = match hierarchy.files.get(&resolve(source)) {
+            Some(text) => text.clone(),
+            None => konnect_sexp::read_consistent(source)?,
+        };
+        let (mut updated, mut hits) = rewrite_project_references(&text, &old_name, &new_name, sexp);
+        if extension == Some("kicad_pcb") {
+            // Footprints on the root sheet name its file. One whose path leads
+            // through a sheet symbol is on that sheet, whatever its file is
+            // called.
+            let (board, sheetfiles) = rewrite_board_sheetfiles(&updated, |chain, file| {
+                let on_child = chain.is_some_and(|c| hierarchy.placements.contains_key(c));
+                (file == old_root && !on_child).then(|| new_root.clone())
+            });
+            updated = board;
+            hits += sheetfiles;
+        }
+        let target_name = resolve(target);
+        rewritten.push(json!({
+            "file": target_name
+                .strip_prefix(&project_dir)
+                .unwrap_or(&target_name)
+                .display()
+                .to_string()
+                .replace('\\', "/"),
+            "references_updated": hits,
+        }));
+        if hits > 0 {
+            transitions.push(FileTransition::replace(resolve(target), text, updated));
+        }
+    }
+
+    // The auto-backup folder is named after the project too, and moves or
+    // stays with the rest.
+    let mut renames = planned_files.clone();
     let backups_from = dir.join(format!("{old_name}-backups"));
     let mut backups = serde_json::Value::Null;
     if backups_from.is_dir() {
         let backups_to = dir.join(format!("{new_name}-backups"));
-        if !dry_run && !backups_to.exists() {
-            std::fs::rename(&backups_from, &backups_to)?;
-        }
         backups = json!(backups_to.file_name().and_then(|s| s.to_str()));
+        if !backups_to.exists() {
+            renames.push((backups_from, backups_to));
+        }
+    }
+
+    if !dry_run {
+        let failed = RenameSet {
+            operation: "rename_project",
+            folder: &journal_dir,
+            renames: &renames,
+            transitions,
+            targets: &targets,
+        }
+        .commit()?;
+        if let Some(failed) = failed {
+            return Ok(failed);
+        }
     }
 
     let mut directory = serde_json::Value::Null;
+    let mut directory_error = serde_json::Value::Null;
     if rename_dir && dir.file_name().and_then(|s| s.to_str()) == Some(old_name.as_str()) {
         if let Some(parent) = dir.parent() {
             let new_dir = parent.join(&new_name);
             if !new_dir.exists() {
-                if !dry_run {
-                    std::fs::rename(&dir, &new_dir)?;
+                // The project itself is already renamed and complete, so a
+                // folder that will not move is reported beside that result.
+                let moved = if dry_run {
+                    Ok(())
+                } else {
+                    std::fs::rename(&dir, &new_dir)
+                };
+                match moved {
+                    Ok(()) => directory = json!(new_dir.display().to_string()),
+                    Err(e) => directory_error = json!(e.to_string()),
                 }
-                directory = json!(new_dir.display().to_string());
             }
         }
     }
@@ -1533,6 +1568,10 @@ async fn handle_rename_project(
         "content_rewrites": rewritten,
         "backups_folder": backups,
         "directory": directory,
+        "directory_error": directory_error,
+        "missing_sheets": hierarchy.missing.iter()
+            .map(|path| path.display().to_string())
+            .collect::<Vec<_>>(),
     })))
 }
 
@@ -1636,7 +1675,7 @@ mod rename_hierarchy_tests {
     use crate::tools::ServerConfig;
     use std::sync::Arc;
 
-    fn test_ctx() -> ToolContext {
+    pub(super) fn test_ctx() -> ToolContext {
         ToolContext::new(
             ServerConfig {
                 kicad_cli: String::new(),
@@ -1675,7 +1714,7 @@ mod rename_hierarchy_tests {
         pro
     }
 
-    fn body(result: &CallToolResult) -> serde_json::Value {
+    pub(super) fn body(result: &CallToolResult) -> serde_json::Value {
         match &result.content[0] {
             crate::mcp::protocol::ToolContent::Text { text } => serde_json::from_str(text).unwrap(),
             _ => panic!("expected text"),
@@ -1755,6 +1794,487 @@ mod rename_hierarchy_tests {
             "dry_run must not write"
         );
         assert!(pro.exists(), "dry_run must not rename");
+    }
+}
+
+/// `rename_project` against KiCad 10.0.5's own `multichannel` demo (root,
+/// child sheet and project file, verbatim; see
+/// `tests/fixtures/annotate_duplicates.README.md`). Each file must be replaced
+/// only if it still holds what the rename read (#851).
+#[cfg(test)]
+mod rename_revision_tests {
+    use super::rename_hierarchy_tests::body;
+    use super::*;
+    use crate::mcp::handler::McpHandler;
+    use crate::tools::sheet_files::rewrite_hook;
+    use crate::tools::ServerConfig;
+    use konnect_sexp::try_commit_file_transaction;
+
+    const ROOT: &str = include_str!("../../tests/fixtures/multichannel_mixer.kicad_sch");
+    const CHILD: &str = include_str!("../../tests/fixtures/multichannel_channel_strip.kicad_sch");
+    const PRO: &str = include_str!("../../tests/fixtures/multichannel_mixer.kicad_pro");
+
+    fn project(dir: &Path) -> PathBuf {
+        std::fs::write(dir.join("multichannel_mixer.kicad_sch"), ROOT).unwrap();
+        std::fs::write(dir.join("multichannel_channel_strip.kicad_sch"), CHILD).unwrap();
+        let pro = dir.join("multichannel_mixer.kicad_pro");
+        std::fs::write(&pro, PRO).unwrap();
+        pro
+    }
+
+    async fn rename(pro: &Path) -> CallToolResult {
+        let handler = McpHandler::new(ServerConfig {
+            kicad_cli: String::new(),
+            kicad_binary: String::new(),
+            ipc_address: String::new(),
+            project_dir: None,
+            jlcpcb_db_path: None,
+            auto_load_toolsets: true,
+            eager_toolsets: true,
+        })
+        .await
+        .expect("handler builds");
+        let response = handler
+            .handle_message(json!({
+                "jsonrpc": "2.0", "id": 851, "method": "tools/call",
+                "params": { "name": "rename_project", "arguments": {
+                    "project": pro.to_string_lossy(), "new_name": "mixer"
+                }}
+            }))
+            .await
+            .expect("tools/call receives a response");
+        assert!(response.error.is_none(), "tool errors are MCP results");
+        serde_json::from_value(response.result.expect("a result")).expect("an MCP result")
+    }
+
+    /// Rename with `hook` run between the renames and the rewrite.
+    async fn rename_with_hook(pro: &Path, hook: impl FnOnce(&Path) + 'static) -> CallToolResult {
+        let dir = pro.parent().unwrap().to_path_buf();
+        rewrite_hook::set(move || hook(&dir));
+        let result = rename(pro).await;
+        assert!(!rewrite_hook::armed(), "the rewrite path skipped the hook");
+        result
+    }
+
+    /// A refusal names the file as it is on disk after the rollback.
+    fn assert_conflict_on(result: &CallToolResult, path: &Path) {
+        assert!(result.is_error, "{:?}", body(result));
+        let error = &body(result)["error"];
+        assert_eq!(error["kind"], "conflict", "{error}");
+        assert_eq!(
+            error["paths"],
+            json!([path.display().to_string()]),
+            "{error}"
+        );
+    }
+
+    fn read(path: &Path) -> String {
+        std::fs::read_to_string(path).unwrap()
+    }
+
+    /// Counts of `(project "multichannel_mixer"` in KiCad's files: the root
+    /// sheet has 29, the child 36.
+    #[tokio::test]
+    async fn a_rename_rewrites_every_reference_and_nothing_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let pro = project(dir.path());
+
+        let result = rename(&pro).await;
+        assert!(!result.is_error, "{:?}", body(&result));
+
+        let root = read(&dir.path().join("mixer.kicad_sch"));
+        let child = read(&dir.path().join("multichannel_channel_strip.kicad_sch"));
+        assert_eq!(root.matches("(project \"mixer\"").count(), 29);
+        assert_eq!(child.matches("(project \"mixer\"").count(), 36);
+        let restore =
+            |text: &str| text.replace("(project \"mixer\"", "(project \"multichannel_mixer\"");
+        assert_eq!(restore(&root), ROOT, "only project keys may change");
+        assert_eq!(restore(&child), CHILD, "only project keys may change");
+        assert!(!dir.path().join("multichannel_mixer.kicad_sch").exists());
+        assert!(
+            konnect_sexp::inspect_file_transactions(dir.path())
+                .unwrap()
+                .is_empty(),
+            "a committed rename leaves no journal"
+        );
+    }
+
+    /// The child sheet keeps its name, so KiCad saving it mid-rename is the
+    /// plainest form of the lost edit.
+    #[tokio::test]
+    async fn a_child_sheet_saved_mid_rename_is_kept_and_the_rename_rolls_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let pro = project(dir.path());
+        let child_path = dir.path().join("multichannel_channel_strip.kicad_sch");
+        let saved = CHILD.replace("(property \"Value\" \"CH1\"", "(property \"Value\" \"CH9\"");
+        assert_ne!(saved, CHILD);
+        let result = rename_with_hook(&pro, {
+            let child_path = child_path.clone();
+            let saved = saved.clone();
+            move |_| std::fs::write(&child_path, saved).unwrap()
+        })
+        .await;
+        assert_conflict_on(&result, &child_path);
+
+        assert_eq!(read(&child_path), saved, "the save KiCad made must survive");
+        assert_eq!(read(&dir.path().join("multichannel_mixer.kicad_sch")), ROOT);
+        assert_eq!(read(&pro), PRO);
+        assert!(!dir.path().join("mixer.kicad_sch").exists());
+        assert!(!dir.path().join("mixer.kicad_pro").exists());
+    }
+
+    /// A save to the root lands under its new name, and must follow it back.
+    #[tokio::test]
+    async fn a_root_sheet_saved_mid_rename_is_kept_under_its_old_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let pro = project(dir.path());
+        let saved = format!("{ROOT}\r\n");
+        let result = rename_with_hook(&pro, {
+            let saved = saved.clone();
+            move |dir| std::fs::write(dir.join("mixer.kicad_sch"), saved).unwrap()
+        })
+        .await;
+        assert_conflict_on(&result, &dir.path().join("multichannel_mixer.kicad_sch"));
+
+        assert_eq!(
+            read(&dir.path().join("multichannel_mixer.kicad_sch")),
+            saved
+        );
+        assert_eq!(
+            read(&dir.path().join("multichannel_channel_strip.kicad_sch")),
+            CHILD
+        );
+        assert_eq!(read(&pro), PRO);
+        assert!(!dir.path().join("mixer.kicad_sch").exists());
+    }
+
+    /// KiCad opening the renamed root before the rewrite is refused too, and
+    /// the renames are undone.
+    #[tokio::test]
+    async fn a_sheet_kicad_opens_mid_rename_rolls_the_rename_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let pro = project(dir.path());
+        let result = rename_with_hook(&pro, |dir| {
+            std::fs::write(dir.join("~mixer.kicad_sch.lck"), "user\nhost\n").unwrap()
+        })
+        .await;
+        assert_conflict_on(&result, &dir.path().join("multichannel_mixer.kicad_sch"));
+
+        assert_eq!(read(&dir.path().join("multichannel_mixer.kicad_sch")), ROOT);
+        assert_eq!(
+            read(&dir.path().join("multichannel_channel_strip.kicad_sch")),
+            CHILD
+        );
+        assert_eq!(read(&pro), PRO);
+        assert!(!dir.path().join("mixer.kicad_sch").exists());
+    }
+
+    /// KiCad holding the project under its old name is refused before
+    /// anything moves: its next save would recreate that name.
+    #[tokio::test]
+    async fn a_project_open_in_kicad_is_not_renamed() {
+        let dir = tempfile::tempdir().unwrap();
+        let pro = project(dir.path());
+        let root = dir.path().join("multichannel_mixer.kicad_sch");
+        std::fs::write(
+            dir.path().join("~multichannel_mixer.kicad_sch.lck"),
+            "user\nhost\n",
+        )
+        .unwrap();
+
+        let result = rename(&pro).await;
+        assert_conflict_on(&result, &root);
+
+        assert_eq!(read(&root), ROOT);
+        assert_eq!(read(&pro), PRO);
+        assert!(!dir.path().join("mixer.kicad_pro").exists());
+    }
+
+    /// A journal an interrupted edit left on the old root name is completed
+    /// before anything moves; after the renames it could only fail.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_journal_left_on_the_old_name_is_recovered_before_the_rename() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pro = project(dir.path());
+        let root = dir.path().join("multichannel_mixer.kicad_sch");
+        // The sealed entry sorts first, so the root is never written and the
+        // journal stays pending on it.
+        let sealed = dir.path().join("a_sealed");
+        std::fs::create_dir(&sealed).unwrap();
+        std::fs::write(sealed.join("notes.txt"), "before").unwrap();
+        std::fs::set_permissions(&sealed, std::fs::Permissions::from_mode(0o555)).unwrap();
+        if std::fs::write(sealed.join("probe"), "").is_ok() {
+            return; // Permissions are not enforced (running as root).
+        }
+        let edited = format!("{ROOT}\r\n");
+        let failure = try_commit_file_transaction(
+            dir.path(),
+            vec![
+                FileTransition::replace(sealed.join("notes.txt"), "before", "after"),
+                FileTransition::replace(&root, ROOT, edited.clone()),
+            ],
+        )
+        .expect_err("the sealed entry cannot be written");
+        assert!(failure.journal.is_some(), "{:?}", failure.error);
+        std::fs::set_permissions(&sealed, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            read(&root),
+            ROOT,
+            "the journal is still pending on the root"
+        );
+
+        let result = rename(&pro).await;
+        assert!(!result.is_error, "{:?}", body(&result));
+        let renamed = read(&dir.path().join("mixer.kicad_sch"));
+        assert_eq!(
+            renamed.replace("(project \"mixer\"", "(project \"multichannel_mixer\""),
+            edited,
+            "the recovered edit must survive the rename"
+        );
+    }
+
+    /// A rollback that cannot put a file back is not reported as one.
+    #[tokio::test]
+    async fn a_rollback_that_fails_is_reported_as_uncertain() {
+        let dir = tempfile::tempdir().unwrap();
+        let pro = project(dir.path());
+        let child_path = dir.path().join("multichannel_channel_strip.kicad_sch");
+        let saved = format!("{CHILD}\r\n");
+        let result = rename_with_hook(&pro, {
+            let saved = saved.clone();
+            move |dir| {
+                std::fs::write(&child_path, saved).unwrap();
+                // Something now occupies the old root name.
+                std::fs::create_dir(dir.join("multichannel_mixer.kicad_sch")).unwrap();
+            }
+        })
+        .await;
+
+        let error = &body(&result)["error"];
+        assert_eq!(error["kind"], "mutation_outcome_uncertain", "{error}");
+        assert_eq!(error["path"], dir.path().display().to_string(), "{error}");
+        assert!(
+            error["reason"]
+                .as_str()
+                .unwrap()
+                .contains("mixer.kicad_sch back to"),
+            "{error}"
+        );
+        assert_eq!(read(&dir.path().join("mixer.kicad_sch")), ROOT);
+    }
+}
+
+/// `rename_project` on a hierarchy with sheets in other folders and a board
+/// (see `tests/fixtures/sheet_files_kicad10/README.md`).
+#[cfg(test)]
+mod rename_reference_tests {
+    use super::rename_hierarchy_tests::{body, test_ctx};
+    use super::*;
+    use crate::tools::sheet_files::fixture::{board_sheetfiles, project, read};
+
+    async fn rename(dir: &Path, dry_run: bool) -> CallToolResult {
+        handle_rename_project(
+            &json!({
+                "project": dir.join("demo.kicad_pro"),
+                "new_name": "renamed",
+                "dry_run": dry_run,
+            }),
+            &test_ctx(),
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn renaming_updates_the_boards_root_sheetfile_and_no_other() {
+        let tmp = project();
+        let dir = tmp.path();
+        // A nested sheet that shares the root's filename, and a name that
+        // merely ends with it.
+        std::fs::rename(
+            dir.join("sub/deep/leaf.kicad_sch"),
+            dir.join("sub/demo.kicad_sch"),
+        )
+        .unwrap();
+        let mid = dir.join("sub/mid.kicad_sch");
+        std::fs::write(
+            &mid,
+            read(&mid).replace("deep/leaf.kicad_sch", "demo.kicad_sch"),
+        )
+        .unwrap();
+        let root = dir.join("demo.kicad_sch");
+        std::fs::rename(dir.join("strip.kicad_sch"), dir.join("my-demo.kicad_sch")).unwrap();
+        std::fs::write(
+            &root,
+            read(&root).replace("strip.kicad_sch", "my-demo.kicad_sch"),
+        )
+        .unwrap();
+        let board = dir.join("demo.kicad_pcb");
+        let before = read(&board)
+            .replace("deep/leaf.kicad_sch", "demo.kicad_sch")
+            .replace("strip.kicad_sch", "my-demo.kicad_sch");
+        std::fs::write(&board, &before).unwrap();
+
+        let result = rename(dir, false).await;
+        assert!(!result.is_error, "{result:?}");
+
+        let after = read(&dir.join("renamed.kicad_pcb"));
+        assert_eq!(
+            board_sheetfiles(&after),
+            [
+                ("R1", "renamed.kicad_sch"),
+                ("R2", "sub/mid.kicad_sch"),
+                ("R3", "demo.kicad_sch"),
+                ("R4", "my-demo.kicad_sch"),
+                ("R5", "my-demo.kicad_sch"),
+            ]
+            .map(|(r, f)| (r.to_string(), f.to_string()))
+        );
+        assert_eq!(
+            after.replace("renamed.kicad_sch", "demo.kicad_sch"),
+            before,
+            "only sheetfile entries may change"
+        );
+    }
+
+    #[tokio::test]
+    async fn renaming_follows_the_hierarchy_into_subfolders() {
+        let tmp = project();
+        let dir = tmp.path();
+        let result = rename(dir, false).await;
+        assert!(!result.is_error, "{result:?}");
+        for sheet in [
+            "renamed.kicad_sch",
+            "strip.kicad_sch",
+            "sub/mid.kicad_sch",
+            "sub/deep/leaf.kicad_sch",
+        ] {
+            let text = read(&dir.join(sheet));
+            assert!(
+                !text.contains("(project \"demo\""),
+                "{sheet} keeps the old name"
+            );
+            assert!(text.contains("(project \"renamed\""), "{sheet}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_dry_run_reports_what_the_rename_does() {
+        let tmp = project();
+        let dir = tmp.path();
+        let before = crate::tools::sheet_files::fixture::snapshot(dir);
+        let planned = body(&rename(dir, true).await);
+        assert_eq!(crate::tools::sheet_files::fixture::snapshot(dir), before);
+        let done = body(&rename(dir, false).await);
+        assert_eq!(planned["content_rewrites"], done["content_rewrites"]);
+        let count = |file: &str| {
+            done["content_rewrites"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|entry| entry["file"] == file)
+                .unwrap_or_else(|| panic!("{file} missing from {done}"))["references_updated"]
+                .clone()
+        };
+        assert_eq!(count("renamed.kicad_pcb"), 1);
+        assert_eq!(count("sub/mid.kicad_sch"), 2);
+        assert_eq!(count("sub/deep/leaf.kicad_sch"), 1);
+    }
+
+    /// A sheet outside the project folder is still part of the project.
+    #[tokio::test]
+    async fn renaming_reaches_a_sheet_outside_the_project_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("board");
+        crate::tools::sheet_files::fixture::copy_to(&dir);
+        std::fs::rename(
+            dir.join("strip.kicad_sch"),
+            tmp.path().join("strip.kicad_sch"),
+        )
+        .unwrap();
+        let root = dir.join("demo.kicad_sch");
+        std::fs::write(
+            &root,
+            read(&root).replace("\"strip.kicad_sch", "\"../strip.kicad_sch"),
+        )
+        .unwrap();
+        let result = rename(&dir, false).await;
+        assert!(!result.is_error, "{result:?}");
+        assert!(read(&tmp.path().join("strip.kicad_sch")).contains("(project \"renamed\""));
+        assert!(konnect_sexp::inspect_file_transactions(tmp.path())
+            .unwrap()
+            .is_empty());
+    }
+
+    /// The last file cannot be written, after others already were.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_rewrite_failing_part_way_restores_every_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = project();
+        let dir = tmp.path();
+        let before = crate::tools::sheet_files::fixture::snapshot(dir);
+        let sealed = dir.join("sub/deep");
+        std::fs::set_permissions(&sealed, std::fs::Permissions::from_mode(0o555)).unwrap();
+        if std::fs::write(sealed.join("probe"), "").is_ok() {
+            return; // Permissions are not enforced (running as root).
+        }
+        let result = handle_rename_project(
+            &json!({ "project": dir.join("demo.kicad_pro"), "new_name": "renamed" }),
+            &test_ctx(),
+        )
+        .await;
+        std::fs::set_permissions(&sealed, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            !matches!(&result, Ok(done) if !done.is_error),
+            "the rename cannot succeed"
+        );
+        assert_eq!(crate::tools::sheet_files::fixture::snapshot(dir), before);
+    }
+
+    /// A child sheet that cannot be parsed hides whatever it places.
+    #[tokio::test]
+    async fn a_sheet_that_cannot_be_followed_refuses_the_rename() {
+        let tmp = project();
+        let dir = tmp.path();
+        std::fs::write(dir.join("sub/mid.kicad_sch"), "(kicad_sch (sheet").unwrap();
+        let before = crate::tools::sheet_files::fixture::snapshot(dir);
+        for dry_run in [true, false] {
+            let error = handle_rename_project(
+                &json!({
+                    "project": dir.join("demo.kicad_pro"),
+                    "new_name": "renamed",
+                    "dry_run": dry_run,
+                }),
+                &test_ctx(),
+            )
+            .await
+            .expect_err("an unreadable sheet is refused");
+            assert!(error.to_string().contains("mid.kicad_sch"), "{error}");
+        }
+        assert_eq!(crate::tools::sheet_files::fixture::snapshot(dir), before);
+    }
+
+    #[tokio::test]
+    async fn a_board_open_in_kicad_refuses_the_rename() {
+        use crate::tools::pcb_board::board_mock::{ctx_talking_to, spawn_kicad_holding_board};
+
+        let tmp = project();
+        let dir = tmp.path();
+        let before = crate::tools::sheet_files::fixture::snapshot(dir);
+        let server = spawn_kicad_holding_board(&dir.join("demo.kicad_pcb"), |_| None);
+        let result = handle_rename_project(
+            &json!({ "project": dir.join("demo.kicad_pro"), "new_name": "renamed" }),
+            &ctx_talking_to(server.address().to_string()),
+        )
+        .await
+        .unwrap();
+        assert!(result.is_error);
+        assert_eq!(crate::tools::sheet_files::fixture::snapshot(dir), before);
     }
 }
 

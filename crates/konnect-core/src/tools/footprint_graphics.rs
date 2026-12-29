@@ -4,8 +4,8 @@ use crate::tool;
 use crate::tools::{ToolContext, ToolDef};
 use konnect_schematic_editor::types::fmt_f64;
 use konnect_sexp::writer::{
-    apply_edits, find_balanced_block, find_block_with_leading_whitespace, find_direct_child_blocks,
-    read_consistent, write_atomic_if_unchanged, SexpEdit,
+    apply_edits, find_balanced_block, find_block_starts, find_block_with_leading_whitespace,
+    find_direct_child_blocks, new_uuid, read_consistent, write_atomic_if_unchanged, SexpEdit,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -726,18 +726,28 @@ fn stroke_clause(width_mm: f64) -> String {
     format!("(stroke (width {}) (type solid))", fmt_f64(width_mm))
 }
 
-fn serialize_graphics(layer: &str, graphics: &[FootprintGraphic], indent: &str) -> String {
+/// `with_uuids` gives each graphic its own `uuid`, where KiCad writes it.
+fn serialize_graphics(
+    layer: &str,
+    graphics: &[FootprintGraphic],
+    indent: &str,
+    with_uuids: bool,
+) -> String {
     let mut output = String::new();
     for graphic in graphics {
         output.push('\n');
         output.push_str(indent);
+        let mut layer = format!("(layer \"{layer}\")");
+        if with_uuids {
+            layer.push_str(&format!(" (uuid \"{}\")", new_uuid()));
+        }
         match graphic {
             FootprintGraphic::Line {
                 start,
                 end,
                 stroke_width_mm,
             } => output.push_str(&format!(
-                "(fp_line {} {} {} (layer \"{}\"))",
+                "(fp_line {} {} {} {})",
                 point_clause("start", *start),
                 point_clause("end", *end),
                 stroke_clause(*stroke_width_mm),
@@ -749,7 +759,7 @@ fn serialize_graphics(layer: &str, graphics: &[FootprintGraphic], indent: &str) 
                 end,
                 stroke_width_mm,
             } => output.push_str(&format!(
-                "(fp_arc {} {} {} {} (layer \"{}\"))",
+                "(fp_arc {} {} {} {} {})",
                 point_clause("start", *start),
                 point_clause("mid", *mid),
                 point_clause("end", *end),
@@ -762,7 +772,7 @@ fn serialize_graphics(layer: &str, graphics: &[FootprintGraphic], indent: &str) 
                 stroke_width_mm,
                 fill,
             } => output.push_str(&format!(
-                "(fp_rect {} {} {} (fill {}) (layer \"{}\"))",
+                "(fp_rect {} {} {} (fill {}) {})",
                 point_clause("start", *start),
                 point_clause("end", *end),
                 stroke_clause(*stroke_width_mm),
@@ -780,7 +790,7 @@ fn serialize_graphics(layer: &str, graphics: &[FootprintGraphic], indent: &str) 
                     y: center.y,
                 };
                 output.push_str(&format!(
-                    "(fp_circle {} {} {} (fill {}) (layer \"{}\"))",
+                    "(fp_circle {} {} {} (fill {}) {})",
                     point_clause("center", *center),
                     point_clause("end", end),
                     stroke_clause(*stroke_width_mm),
@@ -799,7 +809,7 @@ fn serialize_graphics(layer: &str, graphics: &[FootprintGraphic], indent: &str) 
                     .collect::<Vec<_>>()
                     .join(" ");
                 output.push_str(&format!(
-                    "(fp_poly (pts {points}) {} (fill {}) (layer \"{}\"))",
+                    "(fp_poly (pts {points}) {} (fill {}) {})",
                     stroke_clause(*stroke_width_mm),
                     fill.as_kicad(),
                     layer
@@ -926,7 +936,10 @@ fn prepare_mutation(
             })
         })
         .unwrap_or_else(|| "  ".to_string());
-    let serialized = serialize_graphics(layer, graphics, &indent);
+    // KiCad 8 introduced `uuid`; KiCad 6 and 7 write `tstamp` instead. Follow
+    // the file, so an older one keeps to its own format.
+    let with_uuids = !find_block_starts(source, "uuid").is_empty();
+    let serialized = serialize_graphics(layer, graphics, &indent, with_uuids);
     let matched_count = selected.len();
     let added_count = if matches!(mode, GraphicsMode::Delete) {
         0
@@ -1091,7 +1104,7 @@ mod tests {
         ]))
         .expect("valid graphics");
 
-        let output = serialize_graphics("B.CrtYd", &graphics, "  ");
+        let output = serialize_graphics("B.CrtYd", &graphics, "  ", false);
 
         for tag in ["fp_line", "fp_arc", "fp_rect", "fp_circle", "fp_poly"] {
             assert!(
@@ -1211,7 +1224,7 @@ mod tests {
         }]))
         .unwrap();
 
-        let output = serialize_graphics("B.CrtYd", &graphics, "  ");
+        let output = serialize_graphics("B.CrtYd", &graphics, "  ", false);
         assert_eq!(output.matches("(xy 0 0)").count(), 1, "{output}");
     }
 
@@ -1263,6 +1276,71 @@ mod tests {
             );
         }
         assert!(konnect_sexp::parse_sexp(&prepared.replacement).is_ok());
+    }
+
+    /// The footprint KiCad 10.0.6 wrote; see pad_zone_connect_kicad10.README.md.
+    const KICAD10_FOOTPRINT: &str =
+        include_str!("../../tests/fixtures/pad_zone_connect_kicad10.kicad_mod");
+
+    #[test]
+    fn new_graphics_get_a_uuid_in_a_file_that_uses_them() {
+        let graphics = parse_graphics(&json!([
+            {"type": "line", "start": {"x": 0.0, "y": 1.0}, "end": {"x": 2.0, "y": 3.0},
+             "stroke_width_mm": 0.05},
+            {"type": "arc", "start": {"x": 0.0, "y": 0.0}, "mid": {"x": 1.0, "y": 1.0},
+             "end": {"x": 2.0, "y": 0.0}, "stroke_width_mm": 0.05},
+            {"type": "rect", "start": {"x": -1.0, "y": -2.0}, "end": {"x": 3.0, "y": 4.0},
+             "stroke_width_mm": 0.05, "fill": "none"},
+            {"type": "circle", "center": {"x": 1.0, "y": 2.0}, "radius_mm": 1.5,
+             "stroke_width_mm": 0.05, "fill": "solid"},
+            {"type": "poly", "points": [{"x": 0.0, "y": 0.0}, {"x": 2.0, "y": 0.0},
+             {"x": 2.0, "y": 1.0}], "stroke_width_mm": 0.05, "fill": "none"}
+        ]))
+        .unwrap();
+        let uuids = |source: &str| -> Vec<String> {
+            find_direct_child_blocks(source, "footprint")
+                .into_iter()
+                .map(|(start, end)| konnect_sexp::parse_sexp(&source[start..end]).unwrap())
+                .filter(|node| node.head().is_some_and(is_supported_graphic))
+                .map(|node| {
+                    node.find_str("uuid")
+                        .expect("every graphic has one")
+                        .to_string()
+                })
+                .collect()
+        };
+        let before = uuids(KICAD10_FOOTPRINT);
+        assert!(!before.is_empty());
+
+        // A layer the fixture draws nothing on, so replace adds as well.
+        for mode in [GraphicsMode::Append, GraphicsMode::Replace] {
+            let prepared =
+                prepare_mutation(KICAD10_FOOTPRINT, "Dwgs.User", mode, &graphics).unwrap();
+            assert_eq!(prepared.matched_count, 0);
+            let after = uuids(&prepared.replacement);
+            assert_eq!(after.len(), before.len() + graphics.len());
+            assert!(before.iter().all(|uuid| after.contains(uuid)));
+            let distinct: std::collections::HashSet<_> = after.iter().collect();
+            assert_eq!(distinct.len(), after.len(), "{after:?}");
+        }
+    }
+
+    #[test]
+    fn new_graphics_get_no_uuid_in_a_file_without_them() {
+        let graphics = parse_graphics(&json!([{
+            "type": "line", "start": {"x": 0.0, "y": 1.0}, "end": {"x": 2.0, "y": 3.0},
+            "stroke_width_mm": 0.05
+        }]))
+        .unwrap();
+        // KiCad 7 writes `tstamp` instead; a mention in text is not a use.
+        let source = OLD_FOOTPRINT.replace("KEEP ON B.CrtYd", "(uuid \\\"x\\\")");
+        let prepared =
+            prepare_mutation(&source, "B.CrtYd", GraphicsMode::Append, &graphics).unwrap();
+        assert_eq!(prepared.added_count, 1);
+        assert_eq!(
+            find_block_starts(&prepared.replacement, "uuid"),
+            Vec::<usize>::new()
+        );
     }
 
     #[test]

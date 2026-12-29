@@ -8,22 +8,21 @@
 use super::cli;
 use crate::mcp::protocol::CallToolResult;
 use crate::tool;
-use crate::tools::sch_connectivity::{net_graph_for, NetGraph, NetRoot};
+use crate::tools::sch_design_nets::{DesignNets, DesignPin, NetId, SchematicSheetInstance};
 use crate::tools::{
-    get_path, invalid_arg, placed_pins_by_reference, project_name_for, sch_hierarchy, ToolContext,
-    ToolDef,
+    get_path, invalid_arg, opt_u32, project_name_for, sch_hierarchy, ToolContext, ToolDef,
 };
 use konnect_schematic_editor as cse;
 use konnect_sexp::{
     parser::parse_sexp,
     schematic::{
         extract_all_net_labels, extract_lib_pins, extract_lib_pins_for_unit,
-        extract_symbol_instances, extract_wires, find_lib_symbol, pin_endpoint, read_schematic,
-        Label, LabelKind,
+        extract_symbol_instances, find_lib_symbol, read_schematic, LabelKind, LibPin,
+        SymbolInstance,
     },
 };
 use serde_json::{json, Value};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use tracing::info;
 
@@ -34,6 +33,8 @@ pub fn tools() -> Vec<ToolDef> {
         tool!(
             "audit_decoupling",
             "Audit schematic connectivity between IC power nets and decoupling capacitors. \
+             Reports the capacitance found on each power net. No capacitor is an error; less \
+             than 100nF on the pin's sheet, or capacitors only on other sheets, is a warning. \
              This does not inspect PCB placement distance; use PCB clearance/placement tools \
              for a physical review. Defaults to one file; set schematic_scope to 'hierarchy' \
              to audit every reachable sheet instance.",
@@ -56,7 +57,8 @@ pub fn tools() -> Vec<ToolDef> {
             "audit_connections",
             "Check for common connection mistakes: missing pull-ups on I2C/reset, \
              missing series resistors on LEDs, floating inputs, outputs shorted together. \
-             Defaults to one file; set schematic_scope to 'hierarchy' to audit every \
+             A multi-function pin wired as a data line is not treated as a reset pin and is \
+             listed in pins_not_treated_as_reset. Defaults to one file; set schematic_scope to 'hierarchy' to audit every \
              reachable sheet instance.",
             json!({
                 "type": "object",
@@ -77,7 +79,8 @@ pub fn tools() -> Vec<ToolDef> {
             "audit_power_rails",
             "Check power rail integrity: missing bulk capacitance, no test points on power rails, \
              voltage regulator output caps missing. Defaults to one file; set schematic_scope \
-             to 'hierarchy' to audit every reachable sheet instance.",
+             to 'hierarchy' to judge each rail once across every reachable sheet instance; a \
+             single file cannot show capacitors that are on other sheets.",
             json!({
                 "type": "object",
                 "properties": {
@@ -118,7 +121,11 @@ pub fn tools() -> Vec<ToolDef> {
              KiCAD's DRC, folding its errors, unconnected items and schematic-parity findings \
              into the verdict. Reports status, coverage, and diagnostics. Returns an INCOMPLETE \
              verdict instead of approval when coverage is partial, when an audit failed, or \
-             when DRC could not run. This is the tool to call when the user asks 'is my board \
+             when DRC could not run. The response is kept to 20,000 characters: verdict, \
+             coverage, diagnostics and counts by severity and rule are always whole (long \
+             diagnostics can exceed the limit), then the most serious findings that fit, with \
+             the number omitted. Page through the rest with 'offset', or set 'output' to write \
+             every finding to a file. This is the tool to call when the user asks 'is my board \
              ready?' or 'review my design'.",
             json!({
                 "type": "object",
@@ -129,6 +136,21 @@ pub fn tools() -> Vec<ToolDef> {
                         "type": "string",
                         "description": "Minimum severity to include: 'error', 'warning' (default), 'info'",
                         "default": "warning"
+                    },
+                    "offset": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Findings to skip, most serious first. Use findings_page.next_offset from the previous response; each page reruns the review",
+                        "default": 0
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Maximum findings to return. Fewer are returned when they would not fit the response size limit"
+                    },
+                    "output": {
+                        "type": "string",
+                        "description": "Optional path of a JSON report to write, holding every finding at or above severity_filter. Replaces an existing file; refuses KiCAD design files"
                     }
                 },
                 "required": ["schematic"]
@@ -163,6 +185,9 @@ pub fn tools() -> Vec<ToolDef> {
 #[derive(Debug, Clone, serde::Serialize)]
 struct AuditFinding {
     severity: &'static str, // "error", "warning", "info"
+    /// Stable identifier of the check, so findings can be counted by kind
+    /// without parsing `issue`.
+    rule: &'static str,
     category: &'static str, // "decoupling", "connection", "power", "dfm", "bom"
     component: Option<String>,
     issue: String,
@@ -187,12 +212,24 @@ impl StandaloneSchematicAudit {
         }
     }
 
-    async fn run_file(self, args: &Value, ctx: &ToolContext) -> anyhow::Result<CallToolResult> {
+    /// This audit's body for each sheet of `design`, in the order it was read.
+    fn run(self, design: &DesignNets) -> Vec<anyhow::Result<Value>> {
+        let facts = NetFacts::collect(design);
+        let sheets = 0..design.sheets.len();
         match self {
-            Self::Decoupling => handle_audit_decoupling_file(args, ctx).await,
-            Self::Connections => handle_audit_connections_file(args, ctx).await,
-            Self::PowerRails => handle_audit_power_rails_file(args, ctx).await,
-            Self::BomHealth => handle_check_bom_health_file(args, ctx).await,
+            Self::Decoupling => sheets
+                .map(|sheet| Ok(audit_sheet_decoupling(design, &facts, sheet)))
+                .collect(),
+            Self::Connections => sheets
+                .map(|sheet| Ok(audit_sheet_connections(design, &facts, sheet)))
+                .collect(),
+            Self::PowerRails => audit_design_power_rails(design, &facts)
+                .into_iter()
+                .map(Ok)
+                .collect(),
+            Self::BomHealth => sheets
+                .map(|sheet| check_file_bom_health(&design.sheets[sheet].instance.path))
+                .collect(),
         }
     }
 }
@@ -227,28 +264,21 @@ async fn handle_check_bom_health(
 
 // ─── Decoupling audit ────────────────────────────────────────────────────────
 
-async fn handle_audit_decoupling_file(
-    args: &serde_json::Value,
-    _ctx: &ToolContext,
-) -> anyhow::Result<CallToolResult> {
-    let sch_path = get_path(args, "schematic")?;
-    info!(schematic = %sch_path.display(), "[BETA] Running decoupling audit");
-    let (_, tree) = read_schematic(&sch_path)?;
+/// The least capacitance a power pin's net is expected to carry on its sheet.
+const MIN_DECOUPLING_NF: f64 = 100.0;
 
-    let placed = placed_pins_by_reference(&tree);
-    let wires = extract_wires(&tree);
-    let labels = extract_all_net_labels(&tree);
-    let mut graph = net_graph_for(&tree, &wires, &labels);
+fn audit_sheet_decoupling(design: &DesignNets, facts: &NetFacts, sheet: usize) -> Value {
+    let audited = &design.sheets[sheet];
+    info!(schematic = %audited.instance.path.display(), "[BETA] Running decoupling audit");
 
     let mut findings = Vec::new();
     let mut pass_count = 0;
     let mut total_power_pins = 0;
-
-    // Collect all capacitor references and their net connections
-    let (cap_roots, _) = capacitor_nets(&mut graph, &placed);
+    let mut nets: Vec<(NetId, Vec<String>)> = Vec::new();
 
     // For each IC (non-passive, non-connector component), check power pins
-    for (inst, pins) in &placed {
+    for unit in &audited.units {
+        let inst = &unit.instance;
         let is_passive = inst.lib_id.contains("R_")
             || inst.lib_id.contains("C_")
             || inst.lib_id.contains("L_")
@@ -261,237 +291,450 @@ async fn handle_audit_decoupling_file(
             continue;
         }
 
-        // Find power pins (power_in type, or named VCC/VDD/VBUS/3V3/etc.)
-        for (pin, transform) in pins {
-            let is_power_pin = is_power_pin_name(&pin.name);
-            if !is_power_pin {
+        for DesignPin { pin, net, .. } in &unit.pins {
+            // By name: VCC, VDD, VBUS, 3V3 and the like.
+            if !is_power_pin_name(&pin.name) {
                 continue;
             }
             total_power_pins += 1;
-
-            // Get the endpoint position of this power pin
-            let (px, py) = pin_endpoint(pin, *transform);
-
-            // Check if there's a capacitor connected to a net that this pin is on
-            let pin_root = graph.root_at(px, py);
-
-            if cap_roots.contains(&pin_root) {
-                pass_count += 1;
-            } else {
-                let pin_net = graph.name_of_root(pin_root);
-                findings.push(AuditFinding {
-                    severity: "error",
-                    category: "decoupling",
-                    component: Some(inst.reference.clone()),
-                    issue: format!(
-                        "Power pin '{}' on {} has no decoupling capacitor{}",
-                        pin.name,
-                        inst.reference,
-                        pin_net
-                            .as_ref()
-                            .map(|n| format!(" (net: {})", n))
-                            .unwrap_or_default()
-                    ),
-                    recommendation: format!(
-                        "Add a 100nF ceramic capacitor close to {} pin '{}'",
-                        inst.reference, pin.name
-                    ),
-                });
+            let label = format!("{}.{}", inst.reference, pin.number);
+            match nets.iter_mut().find(|(known, _)| known == net) {
+                Some((_, pins)) => pins.push(label),
+                None => nets.push((*net, vec![label])),
             }
+
+            let finding = decoupling_finding(design, facts, sheet, inst, pin, *net);
+            if finding
+                .as_ref()
+                .is_none_or(|finding| finding.severity == "info")
+            {
+                pass_count += 1;
+            }
+            findings.extend(finding);
         }
     }
 
-    Ok(CallToolResult::text(
-        serde_json::to_string(&json!({
-            "audit": "decoupling",
-            "scope": "schematic_connectivity",
-            "pcb_distance_checked": false,
-            "findings": findings,
-            "pass_count": pass_count,
-            "total_power_pins": total_power_pins,
-            "summary": format!(
-                "{}/{} power pins have decoupling. {} issues found.",
-                pass_count, total_power_pins, findings.len()
-            )
-        }))
-        .unwrap(),
-    ))
+    let nets: Vec<Value> = nets
+        .into_iter()
+        .map(|(net, power_pins)| {
+            let found = facts.capacitance(net, Some(sheet));
+            let elsewhere = facts.capacitance_elsewhere(net, sheet);
+            json!({
+                "net": design.name(net),
+                "power_pins": power_pins,
+                "capacitance_nf": found.total_nf,
+                "largest_capacitor_nf": found.largest_nf,
+                "capacitors": found.parts,
+                "capacitors_on_other_sheets": elsewhere.parts.len(),
+                "capacitance_on_other_sheets_nf": elsewhere.total_nf,
+            })
+        })
+        .collect();
+
+    json!({
+        "audit": "decoupling",
+        "scope": "schematic_connectivity",
+        "pcb_distance_checked": false,
+        "findings": findings,
+        "power_pin_nets": nets,
+        "pass_count": pass_count,
+        "total_power_pins": total_power_pins,
+        "summary": format!(
+            "{}/{} power pins have decoupling. {} issues found.",
+            pass_count, total_power_pins, findings.len()
+        )
+    })
+}
+
+/// What is wrong with one power pin's decoupling, if anything.
+///
+/// Only a net with no capacitor at all is an error. A capacitor on another
+/// sheet, or a small one on this sheet, may well be deliberate, and the
+/// schematic cannot say.
+fn decoupling_finding(
+    design: &DesignNets,
+    facts: &NetFacts,
+    sheet: usize,
+    inst: &SymbolInstance,
+    pin: &LibPin,
+    net: NetId,
+) -> Option<AuditFinding> {
+    let on_net = design
+        .name(net)
+        .map(|name| format!(" (net: {name})"))
+        .unwrap_or_default();
+    let subject = format!("Power pin '{}' on {}{on_net}", pin.name, inst.reference);
+    let recommendation = format!(
+        "Add a 100nF ceramic capacitor close to {} pin '{}'",
+        inst.reference, pin.name
+    );
+    let finding = |severity, rule, issue: String, recommendation| {
+        Some(AuditFinding {
+            severity,
+            rule,
+            category: "decoupling",
+            component: Some(inst.reference.clone()),
+            issue,
+            recommendation,
+        })
+    };
+
+    let here = facts.capacitance(net, Some(sheet));
+    if here.parts.is_empty() {
+        let elsewhere = facts.capacitance_elsewhere(net, sheet);
+        if elsewhere.parts.is_empty() {
+            let (severity, caveat) = absence(design, net, "error");
+            return finding(
+                severity,
+                "power_pin_no_decoupling",
+                format!(
+                    "Power pin '{}' on {} has no decoupling capacitor{on_net}{caveat}",
+                    pin.name, inst.reference
+                ),
+                recommendation,
+            );
+        }
+        return finding(
+            "warning",
+            "power_pin_decoupled_on_other_sheet",
+            format!(
+                "{subject} has no decoupling capacitor on its own sheet; the net has {} on other sheets",
+                elsewhere.describe()
+            ),
+            recommendation,
+        );
+    }
+    if here.largest_nf >= MIN_DECOUPLING_NF {
+        return None;
+    }
+    if here.unreadable > 0 {
+        return finding(
+            "info",
+            "decoupling_value_unreadable",
+            format!(
+                "{subject} has {}, and the value of {} of them could not be read",
+                here.describe(),
+                here.unreadable
+            ),
+            "Check that the net has at least 100nF, and give each capacitor a value such as '100nF'"
+                .to_string(),
+        );
+    }
+    if here.total_nf < MIN_DECOUPLING_NF {
+        return finding(
+            "warning",
+            "decoupling_below_100nf",
+            format!("{subject} has only {} on its sheet", here.describe()),
+            format!(
+                "Check the datasheet of {}; 100nF per power pin is usual",
+                inst.reference
+            ),
+        );
+    }
+    finding(
+        "info",
+        "no_single_100nf_capacitor",
+        format!(
+            "{subject} has {} on its sheet, but no single capacitor of 100nF or more",
+            here.describe()
+        ),
+        format!(
+            "Check that the capacitors shared by this net are enough for {}",
+            inst.reference
+        ),
+    )
+}
+
+/// How far "nothing was found on this net" can be trusted, as the severity to
+/// report it with and the words that say why it is not higher.
+///
+/// `severity` stands when every sheet was read and the net was followed to its
+/// ends. Otherwise the part may exist where the audit could not look, so the
+/// finding is kept but lowered.
+fn absence(
+    design: &DesignNets,
+    net: NetId,
+    severity: &'static str,
+) -> (&'static str, &'static str) {
+    if design.sheets.len() > 1 && design.continues_through_bus(net) {
+        (
+            "info",
+            "; the net also goes through a bus to a sheet that was not read",
+        )
+    } else if !design.complete {
+        (
+            if severity == "error" {
+                "warning"
+            } else {
+                "info"
+            },
+            " on the sheets that could be read",
+        )
+    } else {
+        (severity, "")
+    }
 }
 
 // ─── Connection audit ────────────────────────────────────────────────────────
 
-async fn handle_audit_connections_file(
-    args: &serde_json::Value,
-    _ctx: &ToolContext,
-) -> anyhow::Result<CallToolResult> {
-    let sch_path = get_path(args, "schematic")?;
-    info!(schematic = %sch_path.display(), "[BETA] Running connection audit");
-    let (_, tree) = read_schematic(&sch_path)?;
-
-    let placed = placed_pins_by_reference(&tree);
-    let wires = extract_wires(&tree);
-    let labels = extract_all_net_labels(&tree);
-    let mut graph = net_graph_for(&tree, &wires, &labels);
-    let pull_up_roots = pull_up_nets(&mut graph, &placed);
+fn audit_sheet_connections(design: &DesignNets, facts: &NetFacts, sheet: usize) -> Value {
+    let audited = &design.sheets[sheet];
+    info!(schematic = %audited.instance.path.display(), "[BETA] Running connection audit");
 
     let mut findings = Vec::new();
+    let mut not_treated_as_reset = Vec::new();
 
-    for (inst, pins) in &placed {
+    for unit in &audited.units {
+        let inst = &unit.instance;
+        let pins = &unit.pins;
         // Check for I2C pull-ups
         if has_i2c_pins(pins) {
             let named = |needle: &str| {
                 pins.iter()
-                    .find(|(pin, _)| pin.name.to_uppercase().contains(needle))
+                    .find(|held| held.pin.name.to_uppercase().contains(needle))
             };
 
-            for (pin_name, placed_pin) in [("SDA", named("SDA")), ("SCL", named("SCL"))] {
-                if let Some((pin, transform)) = placed_pin {
-                    let (px, py) = pin_endpoint(pin, *transform);
-                    let root = graph.root_at(px, py);
-                    let net = graph.name_of_root(root);
-                    if let Some(ref net_name) = net {
-                        if !pull_up_roots.contains(&root) {
-                            findings.push(AuditFinding {
-                                severity: "warning",
-                                category: "connection",
-                                component: Some(inst.reference.clone()),
-                                issue: format!(
-                                    "I2C {} pin on {} (net: {}) has no pull-up resistor",
-                                    pin_name, inst.reference, net_name
-                                ),
-                                recommendation: format!(
-                                    "Add a 4.7k pull-up resistor from {} to VCC",
-                                    net_name
-                                ),
-                            });
-                        }
-                    }
+            for (pin_name, held) in [("SDA", named("SDA")), ("SCL", named("SCL"))] {
+                let Some(net) = held.map(|held| held.net) else {
+                    continue;
+                };
+                let Some(net_name) = design.name(net) else {
+                    continue;
+                };
+                if !facts.pulled_up.contains(&net) {
+                    let (severity, caveat) = absence(design, net, "warning");
+                    findings.push(AuditFinding {
+                        severity,
+                        rule: "i2c_no_pull_up",
+                        category: "connection",
+                        component: Some(inst.reference.clone()),
+                        issue: format!(
+                            "I2C {} pin on {} (net: {}) has no pull-up resistor{caveat}",
+                            pin_name, inst.reference, net_name
+                        ),
+                        recommendation: format!(
+                            "Add a 4.7k pull-up resistor from {} to VCC",
+                            net_name
+                        ),
+                    });
                 }
             }
         }
 
         // Check for reset pins without pull-up
-        for (pin, transform) in pins {
+        for DesignPin { pin, net, .. } in pins {
             let name_upper = pin.name.to_uppercase();
-            if (name_upper.contains("RESET") || name_upper.contains("NRST") || name_upper == "RST")
-                && !name_upper.contains("OUT")
+            if !(name_upper.contains("RESET") || name_upper.contains("NRST") || name_upper == "RST")
+                || name_upper.contains("OUT")
+                || facts.pulled_up.contains(net)
             {
-                let (px, py) = pin_endpoint(pin, *transform);
-                let root = graph.root_at(px, py);
-                let net = graph.name_of_root(root);
-                if let Some(ref net_name) = net {
-                    if !pull_up_roots.contains(&root) {
-                        findings.push(AuditFinding {
-                            severity: "warning",
-                            category: "connection",
-                            component: Some(inst.reference.clone()),
-                            issue: format!(
-                                "Reset pin '{}' on {} (net: {}) has no pull-up resistor",
-                                pin.name, inst.reference, net_name
-                            ),
-                            recommendation: format!(
-                                "Add a 10k pull-up resistor from {} to VCC with 100nF cap to GND",
-                                net_name
-                            ),
-                        });
-                    }
-                }
+                continue;
             }
+            let Some(net_name) = design.name(*net) else {
+                continue;
+            };
+            let (severity, qualifier) = match reset_pin_use(design, inst, pin, *net) {
+                ResetPinUse::Reset => ("warning", ""),
+                ResetPinUse::Data(evidence) => {
+                    not_treated_as_reset.push(json!({
+                        "component": inst.reference,
+                        "pin": pin.number,
+                        "pin_name": pin.name,
+                        "net": net_name,
+                        "reason": evidence,
+                    }));
+                    continue;
+                }
+                ResetPinUse::Unclear => (
+                    "info",
+                    "; the pin has other functions, so this matters only if it is used as a reset",
+                ),
+            };
+            let (severity, caveat) = absence(design, *net, severity);
+            findings.push(AuditFinding {
+                severity,
+                rule: "reset_no_pull_up",
+                category: "connection",
+                component: Some(inst.reference.clone()),
+                issue: format!(
+                    "Reset pin '{}' on {} (net: {}) has no pull-up resistor{caveat}{qualifier}",
+                    pin.name, inst.reference, net_name
+                ),
+                recommendation: format!(
+                    "Add a 10k pull-up resistor from {} to VCC with 100nF cap to GND",
+                    net_name
+                ),
+            });
         }
     }
 
-    Ok(CallToolResult::text(
-        serde_json::to_string(&json!({
-            "audit": "connections",
-            "findings": findings,
-            "summary": format!("{} connection issues found.", findings.len())
-        }))
-        .unwrap(),
-    ))
+    json!({
+        "audit": "connections",
+        "findings": findings,
+        "pins_not_treated_as_reset": not_treated_as_reset,
+        "summary": format!("{} connection issues found.", findings.len())
+    })
+}
+
+/// What a pin with a reset function is wired as.
+enum ResetPinUse {
+    Reset,
+    /// One of its data functions, with the evidence.
+    Data(String),
+    /// It has other functions and nothing says which one is used.
+    Unclear,
+}
+
+/// Decide what a pin such as `~{HOLD}/~{RESET}/IO3` is used as.
+///
+/// A name that offers only a reset is a reset. One that offers more is judged
+/// by its net: a net named like a reset settles it, and a data function needs
+/// evidence of data, either in the net's name or in a pin at the other end that
+/// can only be data. Anything else stays unclear.
+fn reset_pin_use(
+    design: &DesignNets,
+    inst: &SymbolInstance,
+    pin: &LibPin,
+    net: NetId,
+) -> ResetPinUse {
+    let functions: Vec<&str> = pin.name.split('/').collect();
+    if functions.iter().all(|function| names_a_reset(function))
+        || design.aliases(net).any(names_a_reset)
+    {
+        return ResetPinUse::Reset;
+    }
+    if !functions.iter().any(|function| names_a_data_line(function)) {
+        return ResetPinUse::Unclear;
+    }
+    if let Some(name) = design.aliases(net).find(|name| names_a_data_line(name)) {
+        return ResetPinUse::Data(format!("the net is named '{name}'"));
+    }
+    design
+        .sheets
+        .iter()
+        .flat_map(|sheet| &sheet.units)
+        .filter(|unit| unit.instance.reference != inst.reference)
+        .flat_map(|unit| unit.pins.iter().map(move |held| (unit, held)))
+        .find(|(_, held)| held.net == net && held.pin.name.split('/').all(names_a_data_line))
+        .map_or(ResetPinUse::Unclear, |(unit, held)| {
+            ResetPinUse::Data(format!(
+                "it is wired to data pin '{}' of {}",
+                held.pin.name, unit.instance.reference
+            ))
+        })
+}
+
+/// The words of a pin or net name, uppercase: `QSPI_SD3` is `QSPI`, `SD3`.
+fn name_words(name: &str) -> impl Iterator<Item = String> + '_ {
+    name.split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(str::to_uppercase)
+}
+
+fn names_a_reset(name: &str) -> bool {
+    name_words(name).any(|word| {
+        word.contains("RESET")
+            || word.contains("NRST")
+            || word.starts_with("RST")
+            || word.ends_with("RST")
+    })
+}
+
+/// Whether a name has a numbered data line (`IO3`, `SD3`, `D3`, `DQ3`) or a
+/// serial data line in it.
+fn names_a_data_line(name: &str) -> bool {
+    name_words(name).any(|word| {
+        let stem = word.trim_end_matches(|c: char| c.is_ascii_digit());
+        if stem.len() < word.len() {
+            ["IO", "SIO", "SD", "D", "DQ", "DAT", "DATA"].contains(&stem)
+        } else {
+            ["MOSI", "MISO", "SDI", "SDO"].contains(&stem)
+        }
+    })
 }
 
 // ─── Power rail audit ────────────────────────────────────────────────────────
 
-async fn handle_audit_power_rails_file(
-    args: &serde_json::Value,
-    _ctx: &ToolContext,
-) -> anyhow::Result<CallToolResult> {
-    let sch_path = get_path(args, "schematic")?;
-    info!(schematic = %sch_path.display(), "[BETA] Running power rail audit");
-    let (_, tree) = read_schematic(&sch_path)?;
-
-    let placed = placed_pins_by_reference(&tree);
-    let wires = extract_wires(&tree);
-    let labels = extract_all_net_labels(&tree);
-    let mut graph = net_graph_for(&tree, &wires, &labels);
-
-    let mut findings = Vec::new();
-
-    // Find all power nets (from power symbols and labels)
-    let rails = power_rails(&mut graph, &labels);
-
-    // Check each power net for bulk capacitance
-    let (cap_roots, bulk_cap_roots) = capacitor_nets(&mut graph, &placed);
+/// Judge every rail once over the whole design, and return one body per sheet.
+///
+/// A rail's findings go to the first sheet that draws it, so the bodies add up
+/// to one finding per fault. A sheet that only passes a rail through used to be
+/// told that the rail had no capacitors, because they are on another sheet.
+fn audit_design_power_rails(design: &DesignNets, facts: &NetFacts) -> Vec<Value> {
+    info!("[BETA] Running power rail audit");
+    let rails = power_rails(design);
+    let mut findings: Vec<Vec<AuditFinding>> = vec![Vec::new(); design.sheets.len()];
 
     for rail in &rails {
-        let PowerRail {
-            root, name: net, ..
-        } = rail;
+        let PowerRail { net, name, .. } = rail;
         if rail.any_name_contains("GND") || rail.any_name_contains("VSS") {
             continue; // Ground nets don't need caps
         }
 
-        if !cap_roots.contains(root) {
-            findings.push(AuditFinding {
-                severity: "error",
+        if facts.capacitance(*net, None).parts.is_empty() {
+            let (severity, caveat) = absence(design, *net, "error");
+            findings[rail.sheets[0]].push(AuditFinding {
+                severity,
+                rule: "rail_no_decoupling",
                 category: "power",
                 component: None,
-                issue: format!("Power rail '{}' has no decoupling capacitors", net),
-                recommendation: format!("Add at least one 100nF ceramic cap on the '{}' rail", net),
+                issue: format!("Power rail '{name}' has no decoupling capacitors{caveat}"),
+                recommendation: format!("Add at least one 100nF ceramic cap on the '{name}' rail"),
             });
-        } else if !bulk_cap_roots.contains(root) {
-            findings.push(AuditFinding {
-                severity: "warning",
+        } else if !facts.bulk.contains(net) {
+            let (severity, caveat) = absence(design, *net, "warning");
+            findings[rail.sheets[0]].push(AuditFinding {
+                severity,
+                rule: "rail_no_bulk_capacitance",
                 category: "power",
                 component: None,
-                issue: format!("Power rail '{}' has no bulk capacitance (>= 10uF)", net),
+                issue: format!("Power rail '{name}' has no bulk capacitance (>= 10uF){caveat}"),
                 recommendation: format!(
-                    "Add a 10uF or larger electrolytic/ceramic cap on the '{}' rail near the power source",
-                    net
+                    "Add a 10uF or larger electrolytic/ceramic cap on the '{name}' rail near the power source"
                 ),
             });
         }
     }
 
     // Check for test points on power rails
-    let test_point_roots = test_point_nets(&mut graph, &placed);
     for rail in &rails {
-        let PowerRail {
-            root, name: net, ..
-        } = rail;
+        let PowerRail { net, name, .. } = rail;
         if rail.any_name_contains("GND") {
             continue;
         }
-        if !test_point_roots.contains(root) {
-            findings.push(AuditFinding {
+        if !facts.test_points.contains(net) {
+            findings[rail.sheets[0]].push(AuditFinding {
                 severity: "info",
+                rule: "rail_no_test_point",
                 category: "power",
                 component: None,
-                issue: format!("Power rail '{}' has no test point", net),
-                recommendation: format!("Add a test point on '{}' for debugging", net),
+                issue: format!("Power rail '{name}' has no test point"),
+                recommendation: format!("Add a test point on '{name}' for debugging"),
             });
         }
     }
 
-    Ok(CallToolResult::text(
-        serde_json::to_string(&json!({
-            "audit": "power_rails",
-            "power_nets": rails.iter().map(|rail| &rail.name).collect::<Vec<_>>(),
-            "findings": findings,
-            "summary": format!("{} power rail issues found across {} rails.", findings.len(), rails.len())
-        }))
-        .unwrap(),
-    ))
+    findings
+        .into_iter()
+        .enumerate()
+        .map(|(sheet, findings)| {
+            let names: Vec<&String> = rails
+                .iter()
+                .filter(|rail| rail.sheets.contains(&sheet))
+                .map(|rail| &rail.name)
+                .collect();
+            json!({
+                "audit": "power_rails",
+                "power_nets": names,
+                "findings": findings,
+                "summary": format!(
+                    "{} power rail issues found across {} rails.",
+                    findings.len(),
+                    names.len()
+                )
+            })
+        })
+        .collect()
 }
 
 // ─── Manufacturing audit ─────────────────────────────────────────────────────
@@ -522,6 +765,7 @@ async fn handle_audit_manufacturing(
     if !has_edge_cuts {
         findings.push(AuditFinding {
             severity: "error",
+            rule: "no_board_outline",
             category: "dfm",
             component: None,
             issue: "No board outline found (Edge.Cuts layer is empty)".to_string(),
@@ -551,6 +795,7 @@ async fn handle_audit_manufacturing(
     if back_count > 0 && front_count > 0 {
         findings.push(AuditFinding {
             severity: "info",
+            rule: "dual_side_assembly",
             category: "dfm",
             component: None,
             issue: format!(
@@ -573,6 +818,7 @@ async fn handle_audit_manufacturing(
             if trace_min < min_trace {
                 findings.push(AuditFinding {
                     severity: "error",
+                    rule: "trace_width_below_fab_minimum",
                     category: "dfm",
                     component: None,
                     issue: format!(
@@ -626,6 +872,8 @@ struct AuditAggregate {
     completed: usize,
     failed: usize,
     findings: Vec<Value>,
+    /// Multi-function pins the connection audit judged to be data lines.
+    not_treated_as_reset: u64,
 }
 
 impl AuditAggregate {
@@ -636,6 +884,7 @@ impl AuditAggregate {
             completed: 0,
             failed: 0,
             findings: Vec::new(),
+            not_treated_as_reset: 0,
         }
     }
 
@@ -646,6 +895,9 @@ impl AuditAggregate {
         diagnostics: &mut Vec<Value>,
     ) {
         self.requested += 1;
+        if let Ok(result) = &result {
+            self.not_treated_as_reset += result_count(result, "pins_not_treated_as_reset");
+        }
         match result {
             Ok(result) => match extract_findings(&result) {
                 Ok(findings) => {
@@ -690,28 +942,26 @@ impl AuditAggregate {
     }
 
     fn summary(&self) -> Value {
-        json!({
+        let mut summary = json!({
             "status": self.status(),
             "requested": self.requested,
             "completed": self.completed,
             "failed": self.failed,
             "findings": self.findings.len()
-        })
+        });
+        if self.not_treated_as_reset > 0 {
+            summary["pins_not_treated_as_reset"] = json!(self.not_treated_as_reset);
+        }
+        summary
     }
 }
 
-#[derive(Clone)]
-struct SchematicSheetInstance {
-    path: PathBuf,
-    instance_path: String,
-}
-
 #[derive(Default)]
-struct SchematicHierarchyTraversal {
-    sheet_instances: usize,
-    schematic_files: Vec<PathBuf>,
-    auditable_instances: Vec<SchematicSheetInstance>,
-    diagnostics: Vec<Value>,
+pub(crate) struct SchematicHierarchyTraversal {
+    pub(crate) sheet_instances: usize,
+    pub(crate) schematic_files: Vec<PathBuf>,
+    pub(crate) auditable_instances: Vec<SchematicSheetInstance>,
+    pub(crate) diagnostics: Vec<Value>,
     seen_files: HashSet<PathBuf>,
 }
 
@@ -777,7 +1027,7 @@ fn collect_hierarchy(
     }
 }
 
-fn inspect_hierarchy(root_path: &Path) -> anyhow::Result<SchematicHierarchyTraversal> {
+pub(crate) fn inspect_hierarchy(root_path: &Path) -> anyhow::Result<SchematicHierarchyTraversal> {
     let project_name = project_name_for(root_path);
     let mut hierarchy_visited = HashSet::new();
     let hierarchy =
@@ -856,13 +1106,7 @@ fn inspect_board_coverage(path: &Path) -> anyhow::Result<BoardReviewCoverage> {
     })
 }
 
-fn args_for_schematic(args: &Value, path: &Path) -> Value {
-    let mut sheet_args = args.clone();
-    sheet_args["schematic"] = json!(path.display().to_string());
-    sheet_args
-}
-
-fn requested_schematic_scope(args: &Value) -> Result<&'static str, CallToolResult> {
+pub(crate) fn requested_schematic_scope(args: &Value) -> Result<&'static str, CallToolResult> {
     match args.get("schematic_scope") {
         None | Some(Value::Null) => Ok("file"),
         Some(Value::String(scope)) if scope == "file" => Ok("file"),
@@ -875,28 +1119,7 @@ fn requested_schematic_scope(args: &Value) -> Result<&'static str, CallToolResul
     }
 }
 
-fn audit_result_json(result: CallToolResult) -> anyhow::Result<Value> {
-    let text = match result.content.first() {
-        Some(crate::mcp::protocol::ToolContent::Text { text }) => text,
-        Some(_) => anyhow::bail!("audit returned non-text content"),
-        None => anyhow::bail!("audit returned no content"),
-    };
-    if result.is_error {
-        anyhow::bail!("audit returned an error result: {text}");
-    }
-    let body: Value = serde_json::from_str(text)?;
-    if !body.is_object() {
-        anyhow::bail!("audit result was not a JSON object");
-    }
-    Ok(body)
-}
-
-fn schematic_symbol_count(path: &Path) -> anyhow::Result<usize> {
-    let (_, tree) = read_schematic(path)?;
-    Ok(extract_symbol_instances(&tree).len())
-}
-
-fn decorate_file_audit_result(body: &mut Value, symbol_instances: usize) {
+pub(crate) fn decorate_file_audit_result(body: &mut Value, symbol_instances: usize) {
     body["schematic_scope"] = json!("file");
     body["status"] = json!("complete");
     body["coverage"] = json!({
@@ -918,7 +1141,7 @@ fn sum_sheet_metric(sheet_results: &[Value], key: &str) -> u64 {
 async fn handle_scoped_schematic_audit(
     audit: StandaloneSchematicAudit,
     args: &Value,
-    ctx: &ToolContext,
+    _ctx: &ToolContext,
 ) -> anyhow::Result<CallToolResult> {
     let schematic_scope = match requested_schematic_scope(args) {
         Ok(scope) => scope,
@@ -927,68 +1150,54 @@ async fn handle_scoped_schematic_audit(
     let root_path = get_path(args, "schematic")?;
 
     if schematic_scope == "file" {
-        let result = audit.run_file(args, ctx).await?;
-        let mut body = audit_result_json(result)?;
-        decorate_file_audit_result(&mut body, schematic_symbol_count(&root_path)?);
+        let design = DesignNets::load_file(&root_path)?;
+        let mut body = audit
+            .run(&design)
+            .pop()
+            .ok_or_else(|| anyhow::anyhow!("audit returned no result"))??;
+        decorate_file_audit_result(&mut body, design.sheets[0].symbol_instances);
         return Ok(CallToolResult::text(serde_json::to_string(&body)?));
     }
 
     let traversal = inspect_hierarchy(&root_path)?;
     let sheet_instances = traversal.sheet_instances;
     let schematic_files = traversal.schematic_files.len();
+    let every_sheet_found = traversal.diagnostics.is_empty();
     let mut diagnostics = traversal.diagnostics;
     let mut sheet_results = Vec::new();
     let mut findings = Vec::new();
     let mut symbol_instances = 0usize;
 
-    for sheet in &traversal.auditable_instances {
-        let sheet_args = args_for_schematic(args, &sheet.path);
-        let result = match audit.run_file(&sheet_args, ctx).await {
-            Ok(result) => result,
-            Err(error) => {
-                diagnostics.push(json!({
-                    "code": "audit_failed",
-                    "audit": audit.name(),
-                    "source": sheet.path.display().to_string(),
-                    "sheet_instance_path": sheet.instance_path,
-                    "message": error.to_string()
-                }));
-                continue;
-            }
-        };
-        let mut body = match audit_result_json(result) {
+    let design = DesignNets::load(&traversal.auditable_instances, every_sheet_found);
+    let audit_failure = |sheet: &SchematicSheetInstance, error: &anyhow::Error| {
+        json!({
+            "code": "audit_failed",
+            "audit": audit.name(),
+            "source": sheet.path.display().to_string(),
+            "sheet_instance_path": sheet.instance_path,
+            "message": error.to_string()
+        })
+    };
+    for (sheet, error) in &design.unread {
+        diagnostics.push(audit_failure(sheet, error));
+    }
+    for (sheet, result) in design.sheets.iter().zip(audit.run(&design)) {
+        let instance = &sheet.instance;
+        let mut body = match result {
             Ok(body) => body,
             Err(error) => {
-                diagnostics.push(json!({
-                    "code": "invalid_audit_result",
-                    "audit": audit.name(),
-                    "source": sheet.path.display().to_string(),
-                    "sheet_instance_path": sheet.instance_path,
-                    "message": error.to_string()
-                }));
+                diagnostics.push(audit_failure(instance, &error));
                 continue;
             }
         };
-        let sheet_symbol_instances = match schematic_symbol_count(&sheet.path) {
-            Ok(count) => count,
-            Err(error) => {
-                diagnostics.push(json!({
-                    "code": "schematic_parse_failed",
-                    "source": sheet.path.display().to_string(),
-                    "sheet_instance_path": sheet.instance_path,
-                    "message": error.to_string()
-                }));
-                continue;
-            }
-        };
-        symbol_instances += sheet_symbol_instances;
-        decorate_file_audit_result(&mut body, sheet_symbol_instances);
-        body["source"] = json!(sheet.path.display().to_string());
-        body["sheet_instance_path"] = json!(sheet.instance_path);
+        symbol_instances += sheet.symbol_instances;
+        decorate_file_audit_result(&mut body, sheet.symbol_instances);
+        body["source"] = json!(instance.path.display().to_string());
+        body["sheet_instance_path"] = json!(instance.instance_path);
         if let Some(sheet_findings) = body.get_mut("findings").and_then(Value::as_array_mut) {
             for finding in sheet_findings {
-                finding["source"] = json!(sheet.path.display().to_string());
-                finding["sheet_instance_path"] = json!(sheet.instance_path);
+                finding["source"] = json!(instance.path.display().to_string());
+                finding["sheet_instance_path"] = json!(instance.instance_path);
                 findings.push(finding.clone());
             }
         }
@@ -1037,13 +1246,27 @@ async fn handle_scoped_schematic_audit(
             body["pass_count"] = json!(sum_sheet_metric(&sheet_results, "pass_count"));
             body["total_power_pins"] = json!(sum_sheet_metric(&sheet_results, "total_power_pins"));
         }
-        StandaloneSchematicAudit::Connections => {}
-        StandaloneSchematicAudit::PowerRails => {
-            body["power_nets"] = json!(sheet_results
+        StandaloneSchematicAudit::Connections => {
+            body["pins_not_treated_as_reset"] = json!(sheet_results
                 .iter()
-                .filter_map(|result| result.get("power_nets").and_then(Value::as_array))
+                .filter_map(|result| result["pins_not_treated_as_reset"].as_array())
                 .flatten()
-                .cloned()
+                .collect::<Vec<_>>());
+        }
+        StandaloneSchematicAudit::PowerRails => {
+            let rails = power_rails(&design);
+            body["power_nets"] = json!(rails.iter().map(|rail| &rail.name).collect::<Vec<_>>());
+            body["rails"] = json!(rails
+                .iter()
+                .map(|rail| json!({
+                    "net": rail.name,
+                    "names": rail.names,
+                    "sheet_instance_paths": rail
+                        .sheets
+                        .iter()
+                        .map(|sheet| &design.sheets[*sheet].instance.instance_path)
+                        .collect::<Vec<_>>(),
+                }))
                 .collect::<Vec<_>>());
         }
         StandaloneSchematicAudit::BomHealth => {
@@ -1073,8 +1296,27 @@ async fn handle_run_design_review(
         _ => 0,
     };
 
+    let offset = match opt_u32(args, "offset") {
+        Ok(offset) => offset.unwrap_or(0) as usize,
+        Err(error) => return Ok(error),
+    };
+    let limit = match opt_u32(args, "limit") {
+        Ok(Some(0)) => return Ok(invalid_arg("limit", "must be at least 1")),
+        Ok(limit) => limit.map(|limit| limit as usize),
+        Err(error) => return Ok(error),
+    };
+    let output = match args.get("output") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(output)) if !output.trim().is_empty() => Some(output.as_str()),
+        Some(_) => return Ok(invalid_arg("output", "expected a non-empty file path")),
+    };
+
     let root_path = get_path(args, "schematic")?;
     let traversal = inspect_hierarchy(&root_path)?;
+    if let Some(reason) = output.and_then(|output| unusable_report_path(Path::new(output))) {
+        return Ok(invalid_arg("output", reason));
+    }
+    let every_sheet_found = traversal.diagnostics.is_empty();
     let mut diagnostics = traversal.diagnostics;
     let mut schematic_coverage = SchematicReviewCoverage {
         sheet_instances: traversal.sheet_instances,
@@ -1088,24 +1330,32 @@ async fn handle_run_design_review(
         inspect_schematic_coverage(&sheet.path, &mut schematic_coverage, &mut diagnostics);
     }
 
-    let mut audits = vec![
-        AuditAggregate::new("decoupling"),
-        AuditAggregate::new("connections"),
-        AuditAggregate::new("power_rails"),
-        AuditAggregate::new("bom_health"),
-    ];
-
-    for schematic_path in &traversal.schematic_files {
-        let sheet_args = args_for_schematic(args, schematic_path);
-
-        let result = handle_audit_decoupling_file(&sheet_args, ctx).await;
-        audits[0].record(schematic_path, result, &mut diagnostics);
-        let result = handle_audit_connections_file(&sheet_args, ctx).await;
-        audits[1].record(schematic_path, result, &mut diagnostics);
-        let result = handle_audit_power_rails_file(&sheet_args, ctx).await;
-        audits[2].record(schematic_path, result, &mut diagnostics);
-        let result = handle_check_bom_health_file(&sheet_args, ctx).await;
-        audits[3].record(schematic_path, result, &mut diagnostics);
+    // Every audit sees the nets of the whole hierarchy. The work is still
+    // recorded once per file: a sheet used twice repeats the same findings.
+    let design = DesignNets::load(&traversal.auditable_instances, every_sheet_found);
+    let mut audits = Vec::new();
+    for audit in [
+        StandaloneSchematicAudit::Decoupling,
+        StandaloneSchematicAudit::Connections,
+        StandaloneSchematicAudit::PowerRails,
+        StandaloneSchematicAudit::BomHealth,
+    ] {
+        let mut aggregate = AuditAggregate::new(audit.name());
+        let mut results: Vec<(&Path, anyhow::Result<Value>)> = design
+            .sheets
+            .iter()
+            .map(|sheet| sheet.instance.path.as_path())
+            .zip(audit.run(&design))
+            .collect();
+        for file in &traversal.schematic_files {
+            let canonical = file.canonicalize().ok();
+            let (of_file, rest) = results.into_iter().partition(|(path, _)| {
+                path == file || (canonical.is_some() && path.canonicalize().ok() == canonical)
+            });
+            results = rest;
+            aggregate.record(file, merge_instances(file, of_file), &mut diagnostics);
+        }
+        audits.push(aggregate);
     }
 
     if schematic_coverage.symbol_instances == 0 {
@@ -1236,6 +1486,9 @@ async fn handle_run_design_review(
         .flat_map(|audit| audit.findings.iter().cloned())
         .collect::<Vec<_>>();
 
+    // Counted before the severity filter, like the three totals below it.
+    let findings_by_rule = count_findings_by_rule(&audits);
+
     // Collect and filter findings
     let mut error_count = 0;
     let mut warning_count = 0;
@@ -1257,6 +1510,7 @@ async fn handle_run_design_review(
         rank >= min_rank
     });
 
+    // Stable, so pages of one unchanged design line up with each other.
     // Sort by severity (errors first)
     all_findings.sort_by(|a, b| {
         let rank_a = match a["severity"].as_str().unwrap_or("") {
@@ -1315,58 +1569,253 @@ async fn handle_run_design_review(
     );
     outcome["diagnostic_count"] = json!(diagnostics.len());
 
-    Ok(crate::outcome::attach(
-        CallToolResult::text(
-            serde_json::to_string(&json!({
-                "design_review": {
-                    "status": status,
-                    "verdict": verdict,
-                    "errors": error_count,
-                    "warnings": warning_count,
-                    "info": info_count,
-                    "severity_filter": severity_filter,
-                    "findings": all_findings,
-                    "audits": audit_summaries,
-                    "coverage": {
-                        "schematic": {
-                            "sheet_instances": schematic_coverage.sheet_instances,
-                            "schematic_files": schematic_coverage.schematic_files,
-                            "symbol_instances": schematic_coverage.symbol_instances,
-                            "resolved_symbols": schematic_coverage.resolved_symbols,
-                            "unresolved_symbols": schematic_coverage.unresolved_symbols,
-                            "named_nets": schematic_coverage.named_nets,
-                            "multi_unit_symbols": schematic_coverage.multi_unit_symbols
-                        },
-                        "board": board_coverage.map(|coverage| json!({
-                            "footprints": coverage.footprints,
-                            "pads": coverage.pads,
-                            "named_nets": coverage.named_nets
-                        }))
-                    },
-                    // Null when no board was supplied, or when DRC could not run
-                    // — in the latter case `diagnostics` says so and the verdict
-                    // is INCOMPLETE. Never zero: this review must not be able to
-                    // imply a clean board it did not check.
-                    "drc": drc_summary,
-                    "diagnostics": diagnostics
+    let mut body = json!({
+        "design_review": {
+            "status": status,
+            "verdict": verdict,
+            "errors": error_count,
+            "warnings": warning_count,
+            "info": info_count,
+            "findings_by_rule": findings_by_rule,
+            "severity_filter": severity_filter,
+            "audits": audit_summaries,
+            "coverage": {
+                "schematic": {
+                    "sheet_instances": schematic_coverage.sheet_instances,
+                    "schematic_files": schematic_coverage.schematic_files,
+                    "symbol_instances": schematic_coverage.symbol_instances,
+                    "resolved_symbols": schematic_coverage.resolved_symbols,
+                    "unresolved_symbols": schematic_coverage.unresolved_symbols,
+                    "named_nets": schematic_coverage.named_nets,
+                    "multi_unit_symbols": schematic_coverage.multi_unit_symbols
+                },
+                "board": board_coverage.map(|coverage| json!({
+                    "footprints": coverage.footprints,
+                    "pads": coverage.pads,
+                    "named_nets": coverage.named_nets
+                }))
+            },
+            // Null when no board was supplied, or when DRC could not run
+            // — in the latter case `diagnostics` says so and the verdict
+            // is INCOMPLETE. Never zero: this review must not be able to
+            // imply a clean board it did not check.
+            "drc": drc_summary,
+            "diagnostics": diagnostics
+        },
+        "outcome": outcome
+    });
+
+    if let Some(output) = output {
+        let mut report = body.clone();
+        report["design_review"]["findings"] = json!(all_findings);
+        // The review is done either way, so a report that cannot be written is
+        // stated beside it rather than replacing it.
+        body["design_review"]["report_file"] =
+            match super::drc::write_report(output, &serde_json::to_string_pretty(&report)?).await {
+                Ok(()) => json!({
+                    "path": output,
+                    "written": true,
+                    "findings": all_findings.len()
+                }),
+                Err(error) => json!({
+                    "path": output,
+                    "written": false,
+                    "error": format!("{error:#}")
+                }),
+            };
+    }
+
+    attach_findings_page(&mut body, &all_findings, offset, limit)?;
+    Ok(CallToolResult::text(serde_json::to_string(&body)?))
+}
+
+/// The size `run_design_review` keeps its response to, in characters.
+///
+/// A 28-sheet design produced 124,119 characters, which its client refused
+/// outright, so no finding was visible at all. The tool description states this
+/// number; change both together.
+const MAX_REVIEW_RESPONSE_CHARS: usize = 20_000;
+
+/// Room the findings keep when the parts that are never shortened, the
+/// diagnostics above all, use up [`MAX_REVIEW_RESPONSE_CHARS`] by themselves.
+const MIN_FINDINGS_CHARS: usize = 4_000;
+
+/// Add the findings from `offset` that fit, and the account of those that do
+/// not. Everything already in `body` stays whole.
+///
+/// At least one finding is returned whenever one is left, even if it is larger
+/// than its room: a page that returned none would have no next offset.
+fn attach_findings_page(
+    body: &mut Value,
+    findings: &[Value],
+    offset: usize,
+    limit: Option<usize>,
+) -> anyhow::Result<()> {
+    let total = findings.len();
+    let page = |returned: usize| {
+        let next = offset.saturating_add(returned);
+        let omitted = total - returned;
+        json!({
+            "offset": offset,
+            "returned": returned,
+            "total": total,
+            "omitted": omitted,
+            "next_offset": (next < total).then_some(next),
+            "note": (omitted > 0).then(|| format!(
+                "{omitted} of {total} findings at or above severity_filter are not in this \
+                 response. Pass offset to page through them, or output to write them all to a file."
+            )),
+        })
+    };
+
+    // Measured with every number of the page account at its widest.
+    body["design_review"]["findings"] = json!([]);
+    body["design_review"]["findings_page"] = page(0);
+    let fixed = serde_json::to_string(body)?.chars().count() + total.to_string().len() * 2;
+    let room = MAX_REVIEW_RESPONSE_CHARS
+        .saturating_sub(fixed)
+        .max(MIN_FINDINGS_CHARS);
+
+    let mut used = 0;
+    let mut shown = Vec::new();
+    for finding in findings
+        .iter()
+        .skip(offset)
+        .take(limit.unwrap_or(usize::MAX))
+    {
+        let size = serde_json::to_string(finding)?.chars().count() + 1;
+        if !shown.is_empty() && used + size > room {
+            break;
+        }
+        used += size;
+        shown.push(finding);
+    }
+    body["design_review"]["findings_page"] = page(shown.len());
+    body["design_review"]["findings"] = json!(shown);
+    Ok(())
+}
+
+/// One file's result, from the results of every place the file is used.
+///
+/// Two uses of a sheet usually have the same faults, so a repeated finding is
+/// listed once and `sheet_instances` says how often it was made.
+fn merge_instances(
+    file: &Path,
+    results: Vec<(&Path, anyhow::Result<Value>)>,
+) -> anyhow::Result<CallToolResult> {
+    if results.is_empty() {
+        read_schematic(file)?;
+        anyhow::bail!("the sheet was not audited");
+    }
+    let mut findings: Vec<Value> = Vec::new();
+    let mut not_treated_as_reset = Vec::new();
+    for (ordinal, (_, body)) in results.into_iter().enumerate() {
+        let mut body = body?;
+        for mut finding in body["findings"]
+            .as_array_mut()
+            .into_iter()
+            .flat_map(std::mem::take)
+        {
+            let same = |held: &&mut Value| {
+                ["severity", "rule", "component", "issue"]
+                    .iter()
+                    .all(|key| held[*key] == finding[*key])
+            };
+            // Only against earlier uses: one use repeating itself is two pins.
+            match findings
+                .iter_mut()
+                .filter(|held| held["last_use"] != json!(ordinal))
+                .find(same)
+            {
+                Some(held) => {
+                    held["last_use"] = json!(ordinal);
+                    held["sheet_instances"] =
+                        json!(held["sheet_instances"].as_u64().unwrap_or(1) + 1);
                 }
-            }))
-            .unwrap(),
-        ),
-        outcome,
-    ))
+                None => {
+                    finding["last_use"] = json!(ordinal);
+                    findings.push(finding);
+                }
+            }
+        }
+        for pin in body["pins_not_treated_as_reset"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            if !not_treated_as_reset.contains(pin) {
+                not_treated_as_reset.push(pin.clone());
+            }
+        }
+    }
+    for finding in &mut findings {
+        finding
+            .as_object_mut()
+            .map(|finding| finding.remove("last_use"));
+    }
+    Ok(CallToolResult::json(&json!({
+        "findings": findings,
+        "pins_not_treated_as_reset": not_treated_as_reset.len()
+    })))
+}
+
+/// How many findings each rule produced, most serious and most frequent first.
+fn count_findings_by_rule(audits: &[AuditAggregate]) -> Vec<Value> {
+    let mut counts: BTreeMap<(u8, &str, &str, &str), usize> = BTreeMap::new();
+    for audit in audits {
+        for finding in &audit.findings {
+            let severity = finding["severity"].as_str().unwrap_or("info");
+            let rank = match severity {
+                "error" => 0,
+                "warning" => 1,
+                _ => 2,
+            };
+            let rule = finding["rule"].as_str().unwrap_or("unspecified");
+            *counts
+                .entry((rank, audit.name, rule, severity))
+                .or_default() += 1;
+        }
+    }
+    let mut counts: Vec<_> = counts.into_iter().collect();
+    counts.sort_by_key(|((rank, ..), count)| (*rank, std::cmp::Reverse(*count)));
+    counts
+        .into_iter()
+        .map(|((_, audit, rule, severity), count)| {
+            json!({ "audit": audit, "rule": rule, "severity": severity, "count": count })
+        })
+        .collect()
+}
+
+/// Why a report must not be written to `output`, checked before any audit runs.
+/// The write replaces its destination, so a design file is never one.
+fn unusable_report_path(output: &Path) -> Option<&'static str> {
+    // Through a link too: the name alone does not say what would be replaced.
+    let target = output
+        .canonicalize()
+        .unwrap_or_else(|_| output.to_path_buf());
+    let is_design_file = target.extension().is_some_and(|extension| {
+        extension
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            .starts_with("kicad_")
+    });
+    if is_design_file {
+        Some("must not be a KiCAD design file")
+    } else if output.is_dir() {
+        Some("is a directory")
+    } else if output.ancestors().skip(1).any(Path::is_file) {
+        Some("has a parent that is a file, not a directory")
+    } else {
+        None
+    }
 }
 
 // ─── BOM health check ───────────────────────────────────────────────────────
 
-async fn handle_check_bom_health_file(
-    args: &serde_json::Value,
-    _ctx: &ToolContext,
-) -> anyhow::Result<CallToolResult> {
-    let sch_path = get_path(args, "schematic")?;
+fn check_file_bom_health(sch_path: &Path) -> anyhow::Result<Value> {
     info!(schematic = %sch_path.display(), "[BETA] Running BOM health check");
 
-    let sch = cse::Schematic::load(&sch_path)
+    let sch = cse::Schematic::load(sch_path)
         .map_err(|e| anyhow::anyhow!("Failed to load schematic: {e}"))?;
 
     let mut findings = Vec::new();
@@ -1393,6 +1842,7 @@ async fn handle_check_bom_health_file(
             missing_value += 1;
             findings.push(AuditFinding {
                 severity: "warning",
+                rule: "missing_value",
                 category: "bom",
                 component: Some(reference.to_owned()),
                 issue: format!("{} has no value assigned", reference),
@@ -1407,6 +1857,7 @@ async fn handle_check_bom_health_file(
             missing_footprint += 1;
             findings.push(AuditFinding {
                 severity: "error",
+                rule: "missing_footprint",
                 category: "bom",
                 component: Some(reference.to_owned()),
                 issue: format!("{} ({}) has no footprint assigned", reference, value),
@@ -1420,6 +1871,7 @@ async fn handle_check_bom_health_file(
             missing_mpn += 1;
             findings.push(AuditFinding {
                 severity: "warning",
+                rule: "missing_mpn",
                 category: "bom",
                 component: Some(reference.to_owned()),
                 issue: format!(
@@ -1433,21 +1885,18 @@ async fn handle_check_bom_health_file(
         }
     }
 
-    Ok(CallToolResult::text(
-        serde_json::to_string(&json!({
-            "audit": "bom_health",
-            "total_components": total_components,
-            "missing_mpn": missing_mpn,
-            "missing_footprint": missing_footprint,
-            "missing_value": missing_value,
-            "findings": findings,
-            "summary": format!(
-                "{} components, {} issues. {} missing footprints, {} missing values.",
-                total_components, findings.len(), missing_footprint, missing_value
-            )
-        }))
-        .unwrap(),
-    ))
+    Ok(json!({
+        "audit": "bom_health",
+        "total_components": total_components,
+        "missing_mpn": missing_mpn,
+        "missing_footprint": missing_footprint,
+        "missing_value": missing_value,
+        "findings": findings,
+        "summary": format!(
+            "{} components, {} issues. {} missing footprints, {} missing values.",
+            total_components, findings.len(), missing_footprint, missing_value
+        )
+    }))
 }
 
 // ─── Helper functions ────────────────────────────────────────────────────────
@@ -1473,48 +1922,16 @@ fn is_power_pin_name(name: &str) -> bool {
         || upper.contains("PWR")
 }
 
-fn has_i2c_pins(pins: &[PlacedPin]) -> bool {
-    let names: Vec<String> = pins.iter().map(|(p, _)| p.name.to_uppercase()).collect();
-    names.iter().any(|n| n.contains("SDA")) && names.iter().any(|n| n.contains("SCL"))
-}
-
-/// One pin of one placed unit, with the transform that put it on the sheet.
-type PlacedPin = (
-    konnect_sexp::schematic::LibPin,
-    konnect_sexp::geometry::PinTransform,
-);
-
-/// A placed unit and the pins it draws — one entry of [`placed_pins_by_reference`].
-type PlacedUnit = (konnect_sexp::schematic::SymbolInstance, Vec<PlacedPin>);
-
-/// Every net a placed unit's pins reach, as graph roots.
-///
-/// Nets come from the shared net graph, so a pin reaches its net along the
-/// wires and junctions it is drawn with, and a rail named by a power symbol is
-/// a net like any other. The audits used to scan the file for a label within
-/// 0.5 mm of the pin, which followed neither.
-///
-/// Roots rather than names, because an audit asks whether two pins are on *one
-/// net* and a net can carry more than one name. Comparing names made a rail
-/// named by both a power symbol and a label fail that comparison against
-/// itself, reporting the name the capacitors did not resolve to as an
-/// undecoupled rail of its own. A pin on an unnamed net has a root like any
-/// other and is counted here; it is the reporting sites that need a name.
-///
-/// `pins` comes from [`placed_pins_by_reference`], so it holds this unit's pins
-/// only: a triode of an ECC83 does not report the heater's net at its own
-/// coordinates (#182).
-fn pin_net_roots(graph: &mut NetGraph, pins: &[PlacedPin]) -> HashSet<NetRoot> {
-    pins.iter()
-        .map(|(pin, transform)| {
-            let (px, py) = pin_endpoint(pin, *transform);
-            graph.root_at(px, py)
-        })
-        .collect()
+fn has_i2c_pins(pins: &[DesignPin]) -> bool {
+    let has = |needle: &str| {
+        pins.iter()
+            .any(|held| held.pin.name.to_uppercase().contains(needle))
+    };
+    has("SDA") && has("SCL")
 }
 
 /// `C1` is a capacitor, `CN1` is a connector.
-fn is_capacitor(inst: &konnect_sexp::schematic::SymbolInstance) -> bool {
+fn is_capacitor(inst: &SymbolInstance) -> bool {
     inst.reference.starts_with('C') && !inst.reference.starts_with("CN")
 }
 
@@ -1537,73 +1954,200 @@ fn is_bulk_capacitor_value(value: &str) -> bool {
         || upper.contains("47µ")
 }
 
-/// Nets with a capacitor on them, and the subset carrying bulk capacitance
-/// (>= 10uF). One pass, since the second is a subset of the first.
-fn capacitor_nets(
-    graph: &mut NetGraph,
-    placed: &[PlacedUnit],
-) -> (HashSet<NetRoot>, HashSet<NetRoot>) {
-    let mut all = HashSet::new();
-    let mut bulk = HashSet::new();
-    for (inst, pins) in placed.iter().filter(|(inst, _)| is_capacitor(inst)) {
-        let nets = pin_net_roots(graph, pins);
-        if is_bulk_capacitor_value(&inst.value) {
-            bulk.extend(nets.iter().cloned());
-        }
-        all.extend(nets);
-    }
-    (all, bulk)
-}
-
-/// Nets with a test point on them.
-fn test_point_nets(graph: &mut NetGraph, placed: &[PlacedUnit]) -> HashSet<NetRoot> {
-    let is_test_point = |inst: &konnect_sexp::schematic::SymbolInstance| {
-        inst.reference.starts_with("TP") || inst.value.to_uppercase().contains("TESTPOINT")
-    };
-    let mut nets = HashSet::new();
-    for (_, pins) in placed.iter().filter(|(inst, _)| is_test_point(inst)) {
-        nets.extend(pin_net_roots(graph, pins));
-    }
-    nets
-}
-
-/// Nets a resistor pulls up: one of its pins is on a power net, so the nets
-/// its other pins reach are pulled to that rail.
+/// A capacitance written the way schematics write it, in nF: `100nF`, `0.1u`,
+/// `4u7`, `10uF 25V`, `100n/50V`.
 ///
-/// Built once per sheet. Asking per pin instead re-walked every resistor on
-/// the sheet for each I2C or reset pin found.
-fn pull_up_nets(graph: &mut NetGraph, placed: &[PlacedUnit]) -> HashSet<NetRoot> {
-    let mut pulled = HashSet::new();
-    for (_, pins) in placed
-        .iter()
-        .filter(|(inst, _)| inst.reference.starts_with('R'))
-    {
-        let nets = pin_net_roots(graph, pins);
-        // Every name on the net, not the winning one: a rail KiCad calls `SYS`
-        // because a global label outranks its `+3V3` symbol is still the rail
-        // this resistor pulls to.
-        let on_a_rail = nets.iter().any(|root| {
-            graph
-                .aliases_of_root(*root)
-                .iter()
-                .any(|net| is_power_net_name(net))
-        });
-        if on_a_rail {
-            pulled.extend(nets);
+/// A bare number is refused. `104` is 100nF as a printed code and 104pF by
+/// another habit, and a guess here would hide or invent a finding.
+fn capacitance_nf(value: &str) -> Option<f64> {
+    let value = value.trim().replace(',', ".");
+    let digits = value
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .unwrap_or(value.len());
+    let (number, rest) = value.split_at(digits);
+    let rest = rest.trim_start();
+    let unit = rest.chars().next()?;
+    let to_nf = match unit {
+        'p' | 'P' => 1e-3,
+        'n' | 'N' => 1.0,
+        // Both code points for micro are in use.
+        'u' | 'U' | '\u{b5}' | '\u{3bc}' => 1e3,
+        'm' => 1e6,
+        'F' => 1e9,
+        _ => return None,
+    };
+    let mut rest = &rest[unit.len_utf8()..];
+    let mut number = number.to_string();
+    // `4u7`: the unit stands where the decimal point would.
+    let decimals = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len());
+    if decimals > 0 {
+        if number.contains('.') {
+            return None;
         }
+        number = format!("{number}.{}", &rest[..decimals]);
+        rest = &rest[decimals..];
     }
-    pulled
+    if unit != 'F' {
+        rest = rest.strip_prefix(['f', 'F']).unwrap_or(rest);
+    }
+    if rest.starts_with(|c: char| c.is_alphanumeric()) {
+        return None;
+    }
+    // Rounded, so that 0.1uF is 100nF and not a hair less.
+    let nf = number.parse::<f64>().ok()? * to_nf;
+    Some((nf * 1e6).round() / 1e6)
 }
 
-/// One rail of the sheet: the net's graph root, and what that net is called.
+/// A capacitor with a pin on a net.
+struct NetCapacitor {
+    sheet: usize,
+    reference: String,
+    value: String,
+    nf: Option<f64>,
+}
+
+/// The capacitors found on a net, added up.
+#[derive(Default)]
+struct Capacitance {
+    total_nf: f64,
+    largest_nf: f64,
+    /// How many values [`capacitance_nf`] could not read.
+    unreadable: usize,
+    parts: Vec<Value>,
+}
+
+impl Capacitance {
+    fn of<'a>(capacitors: impl Iterator<Item = &'a NetCapacitor>) -> Self {
+        let mut sum = Capacitance::default();
+        for NetCapacitor {
+            reference,
+            value,
+            nf,
+            ..
+        } in capacitors
+        {
+            match nf {
+                Some(nf) => {
+                    sum.total_nf += nf;
+                    sum.largest_nf = sum.largest_nf.max(*nf);
+                }
+                None => sum.unreadable += 1,
+            }
+            sum.parts
+                .push(json!({ "reference": reference, "value": value, "capacitance_nf": nf }));
+        }
+        sum.total_nf = (sum.total_nf * 1e6).round() / 1e6;
+        sum
+    }
+
+    /// `10nF (C4)`, or the count when there are too many to list.
+    fn describe(&self) -> String {
+        let parts = match self.parts.len() {
+            count @ 0..=4 => self.parts[..count]
+                .iter()
+                .filter_map(|part| part["reference"].as_str())
+                .collect::<Vec<_>>()
+                .join(", "),
+            count => format!("{count} capacitors"),
+        };
+        if self.total_nf >= 1000.0 {
+            format!("{}uF ({parts})", self.total_nf / 1000.0)
+        } else {
+            format!("{}nF ({parts})", self.total_nf)
+        }
+    }
+}
+
+/// What the audits ask of a net, collected in one pass over the design.
+struct NetFacts {
+    capacitors: HashMap<NetId, Vec<NetCapacitor>>,
+    /// Nets with a capacitor that reads as bulk capacitance (>= 10uF).
+    bulk: HashSet<NetId>,
+    test_points: HashSet<NetId>,
+    /// Nets a resistor ties to a power net, the power net itself included.
+    pulled_up: HashSet<NetId>,
+}
+
+impl NetFacts {
+    fn collect(design: &DesignNets) -> Self {
+        let mut facts = NetFacts {
+            capacitors: HashMap::new(),
+            bulk: HashSet::new(),
+            test_points: HashSet::new(),
+            pulled_up: HashSet::new(),
+        };
+        for (sheet, unit) in design
+            .sheets
+            .iter()
+            .enumerate()
+            .flat_map(|(sheet, held)| held.units.iter().map(move |unit| (sheet, unit)))
+        {
+            let inst = &unit.instance;
+            let nets: HashSet<NetId> = unit.pins.iter().map(|held| held.net).collect();
+            if is_capacitor(inst) {
+                if is_bulk_capacitor_value(&inst.value) {
+                    facts.bulk.extend(&nets);
+                }
+                for net in &nets {
+                    facts
+                        .capacitors
+                        .entry(*net)
+                        .or_default()
+                        .push(NetCapacitor {
+                            sheet,
+                            reference: inst.reference.clone(),
+                            value: inst.value.clone(),
+                            nf: capacitance_nf(&inst.value),
+                        });
+                }
+            }
+            if inst.reference.starts_with("TP") || inst.value.to_uppercase().contains("TESTPOINT") {
+                facts.test_points.extend(&nets);
+            }
+            // Every name on the net, not the winning one: a rail KiCad calls
+            // `SYS` because a global label outranks its `+3V3` symbol is still
+            // the rail this resistor pulls to.
+            if inst.reference.starts_with('R')
+                && nets
+                    .iter()
+                    .any(|net| design.aliases(*net).any(is_power_net_name))
+            {
+                facts.pulled_up.extend(&nets);
+            }
+        }
+        facts
+    }
+
+    /// The capacitors on `net`, on one sheet or on all of them.
+    fn capacitance(&self, net: NetId, sheet: Option<usize>) -> Capacitance {
+        Capacitance::of(
+            self.on_net(net)
+                .filter(|held| sheet.is_none_or(|sheet| held.sheet == sheet)),
+        )
+    }
+
+    fn capacitance_elsewhere(&self, net: NetId, sheet: usize) -> Capacitance {
+        Capacitance::of(self.on_net(net).filter(|held| held.sheet != sheet))
+    }
+
+    fn on_net(&self, net: NetId) -> impl Iterator<Item = &NetCapacitor> {
+        self.capacitors.get(&net).into_iter().flatten()
+    }
+}
+
+/// One rail of the design.
 struct PowerRail {
-    root: NetRoot,
-    /// The name KiCad would print for this net.
+    net: NetId,
+    /// The name KiCad's precedence gives this net.
     name: String,
     /// Every name on it. The ground skips read all of them: a rail a power
     /// symbol calls `GND` and a global label calls `RETURN` is still ground,
     /// even though the global label wins the name.
     names: BTreeSet<String>,
+    /// The sheets that draw it, in hierarchy order. Never empty.
+    sheets: Vec<usize>,
 }
 
 impl PowerRail {
@@ -1614,45 +2158,41 @@ impl PowerRail {
     }
 }
 
-/// The power rails on the sheet: every net a power symbol names, plus every
+/// The power rails of the design: every net a power symbol names, plus every
 /// label whose name reads like a rail.
 ///
-/// `labels` must be `extract_all_net_labels` — a `+3V3` symbol names a rail
-/// exactly as a label does. `PWR_FLAG` is not a rail and does not appear: its
-/// pin is `power_out`, which the extractor skips.
+/// `PWR_FLAG` is not a rail and does not appear: its pin is `power_out`, which
+/// the label extractor skips.
 ///
-/// One rail per *net*, not per name. A rail named by both a `+3V3` power symbol
-/// and a `VCC` label is one net that KiCad calls `+3V3`, and listing it twice
-/// made every audit below report the name the capacitors did not resolve to as
-/// a rail with nothing on it. The name is [`NetGraph::name_of_root`]'s, so it is
-/// the one KiCad's netlister would print.
-fn power_rails(graph: &mut NetGraph, labels: &[Label]) -> Vec<PowerRail> {
-    // Which nets are rails, and what each is known as, are separate questions,
-    // asked in that order. Collecting names while deciding made the answer
-    // depend on label order: a rail claimed by the `+3V3` symbol lost the `VCC`
-    // label read before it.
-    let mut rail_roots: BTreeSet<NetRoot> = BTreeSet::new();
-    for label in labels
+/// One rail per *net*, not per name or per sheet. A rail named by both a `+3V3`
+/// power symbol and a `VCC` label is one net that KiCad calls `+3V3`, and
+/// listing it twice made every audit above report the name the capacitors did
+/// not resolve to as a rail with nothing on it.
+fn power_rails(design: &DesignNets) -> Vec<PowerRail> {
+    let rail_nets: HashSet<NetId> = design
+        .sheets
         .iter()
-        .filter(|label| label.kind == LabelKind::PowerSymbol || is_power_net_name(&label.net))
-    {
-        rail_roots.insert(graph.root_at(label.x, label.y));
-    }
-    let mut rails: Vec<PowerRail> = rail_roots
+        .flat_map(|sheet| &sheet.labels)
+        .filter(|(label, _)| label.kind == LabelKind::PowerSymbol || is_power_net_name(&label.net))
+        .map(|(_, net)| *net)
+        .collect();
+    let mut rails: Vec<PowerRail> = rail_nets
         .into_iter()
-        .map(|root| {
-            let names = graph.aliases_of_root(root);
-            PowerRail {
-                name: graph
-                    .name_of_root(root)
-                    .or_else(|| names.iter().next().cloned())
-                    .unwrap_or_default(),
-                root,
-                names,
-            }
+        .map(|net| PowerRail {
+            net,
+            name: design.name(net).unwrap_or_default().to_string(),
+            names: design.aliases(net).map(str::to_string).collect(),
+            sheets: (0..design.sheets.len())
+                .filter(|sheet| {
+                    design.sheets[*sheet]
+                        .labels
+                        .iter()
+                        .any(|(_, held)| *held == net)
+                })
+                .collect(),
         })
         .collect();
-    rails.sort_by(|a, b| a.name.cmp(&b.name).then(a.root.cmp(&b.root)));
+    rails.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.sheets.cmp(&b.sheets)));
     rails
 }
 
@@ -1706,6 +2246,7 @@ fn check_silkscreen_overlap(
                 // Less than 1mm apart
                 findings.push(AuditFinding {
                     severity: "warning",
+                    rule: "footprints_too_close",
                     category: "dfm",
                     component: Some(format!("{}, {}", ref_a, ref_b)),
                     issue: format!(
@@ -1726,6 +2267,17 @@ fn find_design_rule_value(content: &str, rule_name: &str) -> Option<f64> {
     let after = &content[pos + pat.len()..];
     let end = after.find(')')?;
     after[..end].trim().parse().ok()
+}
+
+/// A count in an audit's JSON result, 0 when it has none.
+fn result_count(result: &CallToolResult, key: &str) -> u64 {
+    let Some(crate::mcp::protocol::ToolContent::Text { text }) = result.content.first() else {
+        return 0;
+    };
+    serde_json::from_str::<Value>(text)
+        .ok()
+        .and_then(|body| body.get(key)?.as_u64())
+        .unwrap_or(0)
 }
 
 fn extract_findings(result: &CallToolResult) -> Result<Vec<Value>, String> {
@@ -1943,6 +2495,182 @@ mod review_completion_tests {
                 .unwrap_err()
                 .contains("JSON objects")
         );
+    }
+
+    /// `count` resistors with no footprint and no value: two findings each, the
+    /// errors after the warnings in file order.
+    fn faulty_schematic(count: usize) -> String {
+        let body = single_unit_schematic("");
+        let start = body.find("  (symbol\n    (lib_id").unwrap();
+        let end = body.rfind(')').unwrap();
+        let symbols: String = (1..=count)
+            .map(|n| {
+                body[start..end]
+                    .replace("\"R1\"", &format!("\"R{n}\""))
+                    .replace("\"10k\"", "\"\"")
+                    .replace("33333333-3333-4333", &format!("{n:08}-3333-4333"))
+            })
+            .collect();
+        format!("{}{symbols})\n", &body[..start])
+    }
+
+    async fn sized_review(args: Value) -> (usize, Value) {
+        let result = handle_run_design_review(&args, &test_ctx()).await.unwrap();
+        let crate::mcp::protocol::ToolContent::Text { text } = &result.content[0] else {
+            panic!("review result must be text JSON")
+        };
+        (text.chars().count(), review_json(result))
+    }
+
+    /// 600 findings came back whole and the client refused the response, so
+    /// nobody saw one. The parts that decide what to do next all stay.
+    #[tokio::test]
+    async fn a_large_review_fits_its_documented_size_and_says_what_it_left_out() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("large.kicad_sch");
+        std::fs::write(&root, faulty_schematic(300)).unwrap();
+
+        let (size, body) = sized_review(json!({ "schematic": root })).await;
+        let report = &body["design_review"];
+        assert!(size <= MAX_REVIEW_RESPONSE_CHARS, "{size} characters");
+        assert!(
+            size > MAX_REVIEW_RESPONSE_CHARS * 9 / 10,
+            "{size} characters"
+        );
+        assert!(report["verdict"].as_str().unwrap().starts_with("NOT READY"));
+        assert_eq!(report["errors"], 300);
+        assert_eq!(report["warnings"], 300);
+        assert_eq!(report["coverage"]["schematic"]["symbol_instances"], 300);
+        assert_eq!(
+            report["findings_by_rule"],
+            json!([
+                { "audit": "bom_health", "rule": "missing_footprint", "severity": "error", "count": 300 },
+                { "audit": "bom_health", "rule": "missing_value", "severity": "warning", "count": 300 },
+            ])
+        );
+
+        let shown = report["findings"].as_array().unwrap();
+        assert!(!shown.is_empty());
+        assert!(shown.iter().all(|finding| finding["severity"] == "error"));
+        let page = &report["findings_page"];
+        assert_eq!(page["total"], 600);
+        assert_eq!(page["returned"], shown.len());
+        assert_eq!(page["omitted"], 600 - shown.len());
+        assert_eq!(page["next_offset"], shown.len());
+        assert!(page["note"]
+            .as_str()
+            .unwrap()
+            .contains("not in this response"));
+    }
+
+    #[tokio::test]
+    async fn pages_cover_every_finding_once_and_each_fits() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("large.kicad_sch");
+        std::fs::write(&root, faulty_schematic(150)).unwrap();
+
+        let mut issues = Vec::new();
+        let mut offset = json!(0);
+        while !offset.is_null() {
+            let (size, body) = sized_review(json!({ "schematic": root, "offset": offset })).await;
+            assert!(size <= MAX_REVIEW_RESPONSE_CHARS, "{size} characters");
+            let report = &body["design_review"];
+            issues.extend(
+                report["findings"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|finding| finding["issue"].as_str().unwrap().to_string()),
+            );
+            offset = report["findings_page"]["next_offset"].clone();
+        }
+        assert_eq!(issues.len(), 300);
+        assert_eq!(issues.iter().collect::<HashSet<_>>().len(), 300);
+
+        let (_, body) = sized_review(json!({ "schematic": root, "limit": 3 })).await;
+        assert_eq!(body["design_review"]["findings_page"]["returned"], 3);
+        assert_eq!(body["design_review"]["findings_page"]["omitted"], 297);
+    }
+
+    /// The reasons for INCOMPLETE are the one part allowed past the limit.
+    #[tokio::test]
+    async fn incomplete_reasons_are_never_shortened() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("unresolved.kicad_sch");
+        // No embedded symbols, so every part is a diagnostic of its own.
+        let source = faulty_schematic(300);
+        let start = source.find("  (lib_symbols").unwrap();
+        let end = source.find("  (label").unwrap();
+        std::fs::write(
+            &root,
+            format!("{}  (lib_symbols)\n{}", &source[..start], &source[end..]),
+        )
+        .unwrap();
+
+        for offset in [0, 1] {
+            let (size, body) = sized_review(json!({ "schematic": root, "offset": offset })).await;
+            let report = &body["design_review"];
+            assert!(
+                size > MAX_REVIEW_RESPONSE_CHARS,
+                "the fixture must overflow"
+            );
+            assert_eq!(
+                report["verdict"],
+                "INCOMPLETE — review could not evaluate the full design"
+            );
+            assert_eq!(report["diagnostics"].as_array().unwrap().len(), 300);
+            assert!(report["findings_page"]["returned"].as_u64().unwrap() > 1);
+            assert!(report["findings_page"]["omitted"].as_u64().unwrap() > 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_report_file_holds_every_finding() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("large.kicad_sch");
+        let output = tmp.path().join("reports/review.json");
+        std::fs::write(&root, faulty_schematic(150)).unwrap();
+
+        let (size, body) = sized_review(json!({ "schematic": root, "output": output })).await;
+        assert!(size <= MAX_REVIEW_RESPONSE_CHARS, "{size} characters");
+        assert_eq!(body["design_review"]["report_file"]["written"], true);
+        assert_eq!(body["design_review"]["report_file"]["findings"], 300);
+        let report: Value =
+            serde_json::from_str(&std::fs::read_to_string(&output).unwrap()).unwrap();
+        assert_eq!(
+            report["design_review"]["findings"]
+                .as_array()
+                .unwrap()
+                .len(),
+            300
+        );
+        assert_eq!(
+            report["design_review"]["verdict"],
+            body["design_review"]["verdict"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_report_never_replaces_a_design_file() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("root.kicad_sch");
+        std::fs::write(&root, single_unit_schematic("")).unwrap();
+        let before = std::fs::read_to_string(&root).unwrap();
+
+        for output in [
+            root.clone(),
+            tmp.path().to_path_buf(),
+            root.join("review.json"),
+        ] {
+            let result = handle_run_design_review(
+                &json!({ "schematic": root, "output": output }),
+                &test_ctx(),
+            )
+            .await
+            .unwrap();
+            assert!(result.is_error, "{}", output.display());
+        }
+        assert_eq!(std::fs::read_to_string(&root).unwrap(), before);
     }
 
     #[tokio::test]
@@ -2390,6 +3118,7 @@ mod review_completion_tests {
 #[cfg(test)]
 mod net_resolution_tests {
     use super::*;
+    use crate::tools::placed_pins_by_reference;
     use std::io::Write;
 
     fn sheet(body: &str) -> tempfile::NamedTempFile {
@@ -2912,6 +3641,36 @@ mod net_resolution_tests {
         assert_eq!(body["findings"].as_array().unwrap().len(), 0, "{body}");
     }
 
+    /// Two 60 nF parts pass 100 nF together, but none does alone. Neither an
+    /// accusation nor silence: a note, and the pin still counts as decoupled.
+    #[tokio::test]
+    async fn several_small_capacitors_are_noted() {
+        let start = MULTI_UNIT_POWER_SHEET.rfind("  (symbol\n").unwrap();
+        let end = MULTI_UNIT_POWER_SHEET.rfind(')').unwrap();
+        let second = MULTI_UNIT_POWER_SHEET[start..end]
+            .replace("\"C1\"", "\"C2\"")
+            .replace("150 103.81", "160 103.81")
+            .replace("000000000004", "000000000005");
+        let file = sheet(
+            &format!("{}{second})\n", &MULTI_UNIT_POWER_SHEET[..end]).replace("100nF", "60nF"),
+        );
+        let body = audit_json(
+            handle_audit_decoupling(
+                &json!({ "schematic": file.path().to_str().unwrap() }),
+                &test_ctx(),
+            )
+            .await
+            .unwrap(),
+        );
+
+        assert_eq!(body["pass_count"], 1, "{body}");
+        assert_eq!(body["power_pin_nets"][0]["capacitance_nf"], 120.0, "{body}");
+        let findings = body["findings"].as_array().unwrap();
+        assert_eq!(findings.len(), 1, "{body}");
+        assert_eq!(findings[0]["severity"], "info");
+        assert_eq!(findings[0]["rule"], "no_single_100nf_capacitor");
+    }
+
     /// The same sheet through `run_design_review`: a multi-unit part no longer
     /// makes the review incomplete, because its units are now audited.
     #[tokio::test]
@@ -2964,6 +3723,381 @@ mod net_resolution_tests {
                 (2, vec!["1".into(), "2".into(), "3".into()]),
                 (3, vec!["4".into(), "5".into(), "9".into()]),
             ]
+        );
+    }
+}
+
+/// Findings that depend on more than one sheet. The project is KiCad 10.0.8's
+/// own serialization; its README has KiCad's netlist, which is where the
+/// expectations come from.
+#[cfg(test)]
+mod hierarchy_audit_tests {
+    use super::*;
+
+    const ROOT: &str = "hierarchy_nets.kicad_sch";
+
+    struct Project(tempfile::TempDir);
+
+    impl Project {
+        fn new() -> Self {
+            let source =
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/hierarchy_nets");
+            let tmp = tempfile::tempdir().unwrap();
+            for file in ["hierarchy_nets", "supply", "sensor", "digital"] {
+                let file = format!("{file}.kicad_sch");
+                std::fs::copy(source.join(&file), tmp.path().join(&file)).unwrap();
+            }
+            Project(tmp)
+        }
+
+        fn replace(self, file: &str, changes: &[(&str, &str)]) -> Self {
+            let path = self.0.path().join(file);
+            let mut text = std::fs::read_to_string(&path).unwrap();
+            for (from, to) in changes {
+                assert!(text.contains(from), "{file} has no {from}");
+                text = text.replace(from, to);
+            }
+            std::fs::write(path, text).unwrap();
+            self
+        }
+
+        async fn audit(&self, audit: StandaloneSchematicAudit) -> Value {
+            let args = json!({
+                "schematic": self.0.path().join("hierarchy_nets.kicad_sch"),
+                "schematic_scope": "hierarchy"
+            });
+            json_of(handle_scoped_schematic_audit(audit, &args, &test_ctx()).await)
+        }
+    }
+
+    fn json_of(result: anyhow::Result<CallToolResult>) -> Value {
+        let result = result.unwrap();
+        assert!(!result.is_error);
+        let crate::mcp::protocol::ToolContent::Text { text } = &result.content[0] else {
+            panic!("audit result must be text JSON")
+        };
+        serde_json::from_str(text).unwrap()
+    }
+
+    /// `(severity, component, issue)` of every finding.
+    fn findings(body: &Value) -> Vec<(&str, &str, &str)> {
+        body["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|finding| {
+                (
+                    finding["severity"].as_str().unwrap(),
+                    finding["component"].as_str().unwrap_or(""),
+                    finding["issue"].as_str().unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    /// `+3V3` is drawn on four files and decoupled on one of them.
+    #[tokio::test]
+    async fn a_rail_is_judged_once_across_every_sheet() {
+        let body = Project::new()
+            .audit(StandaloneSchematicAudit::PowerRails)
+            .await;
+        assert_eq!(body["status"], "complete", "{body}");
+        assert_eq!(body["power_nets"], json!(["+3V3", "GND", "VDD_ANA"]));
+        assert_eq!(
+            findings(&body),
+            [("info", "", "Power rail 'VDD_ANA' has no test point")]
+        );
+        let rail = &body["rails"][0];
+        assert_eq!(rail["net"], "+3V3");
+        assert_eq!(rail["sheet_instance_paths"].as_array().unwrap().len(), 5);
+    }
+
+    /// The other direction: a rail with no capacitor anywhere is one error,
+    /// not one per sheet and not silence.
+    #[tokio::test]
+    async fn a_rail_without_any_capacitor_is_one_error() {
+        let body = Project::new()
+            .replace(
+                "supply.kicad_sch",
+                &[("\"C1\"", "\"X1\""), ("\"C2\"", "\"X2\"")],
+            )
+            .audit(StandaloneSchematicAudit::PowerRails)
+            .await;
+        let errors: Vec<_> = findings(&body)
+            .into_iter()
+            .filter(|(severity, ..)| *severity == "error")
+            .collect();
+        assert_eq!(
+            errors,
+            [(
+                "error",
+                "",
+                "Power rail '+3V3' has no decoupling capacitors"
+            )]
+        );
+    }
+
+    /// With the sheet that holds the capacitors gone, "none" is not known.
+    #[tokio::test]
+    async fn a_missing_sheet_lowers_what_was_not_found() {
+        let project = Project::new();
+        std::fs::remove_file(project.0.path().join("supply.kicad_sch")).unwrap();
+        let body = project.audit(StandaloneSchematicAudit::PowerRails).await;
+        assert_eq!(body["status"], "partial");
+        assert!(findings(&body).contains(&(
+            "warning",
+            "",
+            "Power rail '+3V3' has no decoupling capacitors on the sheets that could be read"
+        )));
+    }
+
+    /// The op-amps have 10 nF each and a rail with 22 uF on another sheet. The
+    /// 10 nF used to pass, because only its presence was checked.
+    #[tokio::test]
+    async fn small_or_distant_decoupling_is_a_warning_with_its_value() {
+        let body = Project::new()
+            .audit(StandaloneSchematicAudit::Decoupling)
+            .await;
+        let small = "Power pin 'V+' on U1 (net: VDD_ANA) has only 10nF (C4) on its sheet";
+        let distant = |unit: &str| {
+            format!(
+                "Power pin 'VCC' on {unit} (net: +3V3) has no decoupling capacitor on its own \
+                 sheet; the net has 10.1uF (C1, C2) on other sheets"
+            )
+        };
+        assert_eq!(
+            findings(&body),
+            [
+                ("warning", "U1", small),
+                ("warning", "U3", &distant("U3")),
+                ("warning", "U4", &distant("U4")),
+                ("warning", "U1", small),
+            ]
+        );
+        let net = &body["sheet_results"][1]["power_pin_nets"][0];
+        assert_eq!(net["net"], "VDD_ANA", "{body}");
+        assert_eq!(net["power_pins"], json!(["U1.8"]));
+        assert_eq!(net["capacitance_nf"], 10.0);
+        assert_eq!(net["capacitance_on_other_sheets_nf"], 22010.0);
+    }
+
+    #[tokio::test]
+    async fn decoupling_severity_follows_what_is_known() {
+        for (value, expected) in [
+            ("100nF", None),
+            ("0.1\u{b5}F", None),
+            ("99n", Some(("warning", "decoupling_below_100nf"))),
+            ("TBD", Some(("info", "decoupling_value_unreadable"))),
+        ] {
+            let body = Project::new()
+                .replace("sensor.kicad_sch", &[("\"10nF\"", &format!("\"{value}\""))])
+                .audit(StandaloneSchematicAudit::Decoupling)
+                .await;
+            let found = body["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|finding| finding["component"] == "U1")
+                .map(|finding| {
+                    (
+                        finding["severity"].as_str().unwrap(),
+                        finding["rule"].as_str().unwrap(),
+                    )
+                });
+            assert_eq!(found, expected, "{value}");
+        }
+    }
+
+    #[test]
+    fn capacitances_are_read_as_written_and_never_guessed() {
+        for (value, nf) in [
+            ("100nF", Some(100.0)),
+            ("100n", Some(100.0)),
+            ("0.1uF", Some(100.0)),
+            ("0,1uF", Some(100.0)),
+            (".1u", Some(100.0)),
+            ("0.1 \u{b5}F", Some(100.0)),
+            ("0.1\u{3bc}F", Some(100.0)),
+            ("4u7", Some(4700.0)),
+            ("4n7F", Some(4.7)),
+            ("10uF 25V", Some(10_000.0)),
+            ("100n/50V", Some(100.0)),
+            ("100nF_X7R", Some(100.0)),
+            ("1000pF", Some(1.0)),
+            ("1F", Some(1e9)),
+            ("104", None),
+            ("C", None),
+            ("", None),
+            ("nF", None),
+            ("2x10uF", None),
+            ("1.2.3n", None),
+            ("10nH", None),
+        ] {
+            assert_eq!(capacitance_nf(value), nf, "{value}");
+        }
+    }
+
+    /// `~{HOLD}/~{RESET}/IO3` on `FLASH_IO3` is a data line. It is left out of
+    /// the findings and named beside them.
+    #[tokio::test]
+    async fn a_multi_function_pin_wired_as_data_is_not_a_reset() {
+        let project = Project::new();
+        let body = project.audit(StandaloneSchematicAudit::Connections).await;
+        // SDA and SCL have their pull-ups on the root sheet, so nothing at all.
+        assert!(findings(&body).is_empty(), "{body}");
+        let skipped = &body["pins_not_treated_as_reset"];
+        assert_eq!(skipped.as_array().unwrap().len(), 1, "{body}");
+        assert_eq!(skipped[0]["component"], "U4");
+        assert_eq!(skipped[0]["reason"], "the net is named 'FLASH_IO3'");
+
+        // An unhelpful net name, but the other end can only be data.
+        let body = project
+            .replace("digital.kicad_sch", &[("\"FLASH_IO3\"", "\"FLASH_X\"")])
+            .audit(StandaloneSchematicAudit::Connections)
+            .await;
+        assert!(findings(&body).is_empty(), "{body}");
+        assert_eq!(
+            body["pins_not_treated_as_reset"][0]["reason"],
+            "it is wired to data pin 'QSPI_SD3' of U3"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_multi_function_pin_is_a_reset_or_a_note_without_that_evidence() {
+        for (net, severity) in [("FLASH_RST", "warning"), ("FLASH_X", "info")] {
+            let body = Project::new()
+                .replace(
+                    "digital.kicad_sch",
+                    &[
+                        ("\"FLASH_IO3\"", &format!("\"{net}\"")),
+                        ("\"QSPI_SD3\"", "\"GPIO9\""),
+                    ],
+                )
+                .audit(StandaloneSchematicAudit::Connections)
+                .await;
+            let found = findings(&body);
+            assert_eq!(found.len(), 1, "{body}");
+            assert_eq!(found[0].0, severity, "{body}");
+            assert_eq!(body["findings"][0]["rule"], "reset_no_pull_up");
+        }
+    }
+
+    /// U3's data pins, renamed so that the audits have something to ask of
+    /// `D0` and `D1`, which reach the root through the bus `D[0..1]`.
+    fn with_pins_on_the_bus(first: &str, second: &str) -> Project {
+        Project::new().replace(
+            "digital.kicad_sch",
+            &[
+                ("(name \"SDA\"", "(name \"X0\""),
+                ("(name \"SCL\"", "(name \"X1\""),
+                ("(name \"GPIO0\"", &format!("(name \"{first}\"")),
+                ("(name \"GPIO1\"", &format!("(name \"{second}\"")),
+            ],
+        )
+    }
+
+    /// The pull-ups R1 and R2 are on the root, on the other side of the bus.
+    #[tokio::test]
+    async fn a_pull_up_behind_a_bus_is_found() {
+        let body = with_pins_on_the_bus("SDA", "SCL")
+            .audit(StandaloneSchematicAudit::Connections)
+            .await;
+        assert!(findings(&body).is_empty(), "{body}");
+
+        // And missed when it is really missing.
+        let body = with_pins_on_the_bus("SDA", "SCL")
+            .replace(ROOT, &[("\"R1\"", "\"X1\"")])
+            .audit(StandaloneSchematicAudit::Connections)
+            .await;
+        assert_eq!(
+            findings(&body),
+            [(
+                "warning",
+                "U3",
+                "I2C SDA pin on U3 (net: D0) has no pull-up resistor"
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_capacitor_behind_a_bus_is_counted() {
+        let body = with_pins_on_the_bus("VDDA", "GPIO1")
+            .replace(ROOT, &[("\"R1\"", "\"C9\""), ("\"10k\"", "\"100nF\"")])
+            .audit(StandaloneSchematicAudit::Decoupling)
+            .await;
+        assert!(
+            findings(&body).contains(&(
+                "warning",
+                "U3",
+                "Power pin 'VDDA' on U3 (net: D0) has no decoupling capacitor on its own sheet; \
+                 the net has 100nF (C9) on other sheets"
+            )),
+            "{body}"
+        );
+    }
+
+    /// The bus also goes to a sheet whose file is missing, where the pull-up may
+    /// be. The finding stays, as a note that says so.
+    #[tokio::test]
+    async fn a_net_that_leaves_through_a_bus_to_an_unread_sheet_is_a_note() {
+        let missing = r#"(sheet (at 76.2 40.64) (size 20.32 20.32)
+            (uuid "11111111-2222-4333-8444-555555555555")
+            (property "Sheetname" "Missing" (at 76.2 40 0))
+            (property "Sheetfile" "missing.kicad_sch" (at 76.2 62 0))
+            (pin "D[0..1]" bidirectional (at 76.2 45.72 180)
+                (uuid "11111111-2222-4333-8444-666666666666")))
+            (hierarchical_label "D[0..1]""#;
+        let body = with_pins_on_the_bus("SDA", "SCL")
+            .replace(ROOT, &[("\"R1\"", "\"X1\"")])
+            .replace(
+                "digital.kicad_sch",
+                &[("(hierarchical_label \"D[0..1]\"", missing)],
+            )
+            .audit(StandaloneSchematicAudit::Connections)
+            .await;
+        assert_eq!(
+            findings(&body),
+            [(
+                "info",
+                "U3",
+                "I2C SDA pin on U3 (net: D0) has no pull-up resistor; the net also goes \
+                 through a bus to a sheet that was not read"
+            )]
+        );
+    }
+
+    /// The review gives the same judgement as the audits in hierarchy scope,
+    /// and lists the reused sheet's finding once.
+    #[tokio::test]
+    async fn the_design_review_judges_the_hierarchy_too() {
+        let project = Project::new();
+        let body = json_of(
+            handle_run_design_review(
+                &json!({ "schematic": project.0.path().join("hierarchy_nets.kicad_sch") }),
+                &test_ctx(),
+            )
+            .await,
+        );
+        let review = &body["design_review"];
+        assert_eq!(review["errors"], 0, "{review}");
+        assert_eq!(
+            review["findings_by_rule"],
+            json!([
+                { "audit": "decoupling", "rule": "power_pin_decoupled_on_other_sheet", "severity": "warning", "count": 2 },
+                { "audit": "decoupling", "rule": "decoupling_below_100nf", "severity": "warning", "count": 1 },
+                { "audit": "power_rails", "rule": "rail_no_test_point", "severity": "info", "count": 1 },
+            ])
+        );
+        let small = review["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|finding| finding["component"] == "U1")
+            .unwrap();
+        assert_eq!(small["sheet_instances"], 2);
+        assert_eq!(
+            review["audits"]["connections"]["pins_not_treated_as_reset"],
+            1
         );
     }
 }
