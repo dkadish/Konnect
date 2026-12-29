@@ -1,5 +1,6 @@
 //! Tool trait definitions, ToolContext, and all toolset modules.
 
+mod board_editor;
 #[cfg(test)]
 mod board_extents_tests;
 mod board_session;
@@ -18,6 +19,7 @@ mod footprint_metadata;
 mod footprint_models;
 pub mod integration;
 mod jlcpcb_midpoints;
+pub(crate) mod launch;
 mod lcsc_packages;
 pub mod library;
 mod library_footprint;
@@ -265,6 +267,9 @@ pub struct ToolContext {
     /// Boards positively observed open through IPC during this server process.
     /// Sticky state prevents an unsafe file fallback after KiCad disappears.
     pub(crate) board_session: board_session::BoardSessionMemory,
+    /// Boards whose PCB editor answers somewhere other than
+    /// `config.ipc_address`, and the editors this process started.
+    pub(crate) board_editors: board_editor::BoardEditors,
     /// Which configuration file configured this process, captured at startup
     /// and reported read-only by `get_installation_info` (#419). Defaults to
     /// `unavailable` so a caller that does not track the load reports absence
@@ -285,6 +290,7 @@ impl ToolContext {
             observer: crate::observability::CallObserver::new(None),
             jlcpcb_cache: QueryCache::default(),
             board_session: board_session::BoardSessionMemory::default(),
+            board_editors: board_editor::BoardEditors::default(),
             config_resolution: crate::config_resolution::ConfigResolution::unavailable(),
             guidance: std::sync::OnceLock::new(),
         }
@@ -303,9 +309,18 @@ impl ToolContext {
             observer,
             jlcpcb_cache: QueryCache::default(),
             board_session: board_session::BoardSessionMemory::default(),
+            board_editors: board_editor::BoardEditors::default(),
             config_resolution: crate::config_resolution::ConfigResolution::unavailable(),
             guidance: std::sync::OnceLock::new(),
         }
+    }
+
+    /// The IPC endpoint to ask about `board`: the one `launch_kicad_ui` found
+    /// its editor at, else the configured one.
+    pub(crate) fn ipc_address_for(&self, board: &std::path::Path) -> String {
+        self.board_editors
+            .endpoint_of(board)
+            .unwrap_or_else(|| self.config.ipc_address.clone())
     }
 
     /// Attach the startup configuration decision. Separate from the constructors
@@ -722,7 +737,7 @@ where
     let requested = board_path.to_path_buf();
     let observation = requested.clone();
     let memory = ctx.board_session.clone();
-    with_ipc_classified(ctx.config.ipc_address.clone(), move |client| {
+    with_ipc_classified(ctx.ipc_address_for(board_path), move |client| {
         let document = match client.find_open_board(&requested) {
             Ok(document) => document,
             // Classified by the typed status in the chain, never by message

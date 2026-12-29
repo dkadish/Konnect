@@ -145,14 +145,19 @@ pub fn tools() -> Vec<ToolDef> {
         ),
         tool!(
             "launch_kicad_ui",
-            "Launch the KiCAD GUI application and optionally open a project file.",
+            "Open a board in KiCad's PCB editor and wait until that exact board answers over IPC \
+             (pass board; do this before live board tools), or launch the KiCad project manager, \
+             optionally with a project file. Nothing is launched when the board is already open. \
+             board_ready says whether live board tools can use the board; ipc_ready alone only \
+             says that some KiCad window answers.",
             json!({
                 "type": "object",
                 "properties": {
-                    "project": { "type": "string", "description": "Path to .kicad_pro file to open (optional)" },
+                    "board": { "type": "string", "description": "Path to the .kicad_pcb file to open in the PCB editor. Not together with project" },
+                    "project": { "type": "string", "description": "Path to .kicad_pro file to open in the project manager (optional); opens no board" },
                     "wait_ready": {
                         "type": "boolean",
-                        "description": "Wait until KiCAD IPC is responsive before returning",
+                        "description": "Wait until the board (or, without board, KiCAD IPC) answers before returning",
                         "default": true
                     },
                     "timeout_seconds": {
@@ -762,7 +767,7 @@ fn process_list_has_kicad(output: &str) -> bool {
 }
 
 /// Check if the KiCad project manager or either standalone editor is running.
-fn is_kicad_running() -> bool {
+pub(super) fn is_kicad_running() -> bool {
     #[cfg(target_os = "windows")]
     {
         std::process::Command::new("tasklist")
@@ -880,73 +885,123 @@ async fn handle_check_kicad_ui(
     }
 }
 
+/// Whether the PCB editor at `address` holds `board`, or any board at all when
+/// the caller named no project.
+fn board_answers(address: &str, board: Option<PathBuf>) -> bool {
+    let client = konnect_ipc::client::KiCadIpcClient::new(address);
+    // Any absolute path nobody has open; the answer lists what is.
+    let any = std::env::temp_dir().join("konnect-no-such-board.kicad_pcb");
+    match client.probe_board(
+        board.as_deref().unwrap_or(&any),
+        std::time::Duration::from_secs(3),
+    ) {
+        konnect_ipc::BoardProbe::Open => true,
+        konnect_ipc::BoardProbe::OtherBoards(open) => board.is_none() && !open.is_empty(),
+        _ => false,
+    }
+}
+
+/// How often the `wait_ready` loop pings KiCad, watching the process between.
+const KICAD_IPC_POLL: std::time::Duration = std::time::Duration::from_millis(500);
+
 async fn handle_launch_kicad_ui(
     args: &serde_json::Value,
     ctx: &ToolContext,
 ) -> anyhow::Result<CallToolResult> {
     let wait_ready = args["wait_ready"].as_bool().unwrap_or(true);
     let timeout_secs = args["timeout_seconds"].as_u64().unwrap_or(30);
+    if !args["board"].is_null() {
+        if !args["project"].is_null() {
+            return Ok(super::invalid_arg(
+                "board",
+                "cannot be combined with project; board opens the PCB editor, project the project \
+                 manager",
+            ));
+        }
+        let board = get_path(args, "board")?;
+        if timeout_secs > 3600 {
+            return Ok(super::invalid_arg(
+                "timeout_seconds",
+                "must be at most 3600",
+            ));
+        }
+        let timeout = std::time::Duration::from_secs(timeout_secs);
+        return Ok(super::board_editor::open_board(ctx, &board, wait_ready, timeout).await);
+    }
     let binary = find_kicad_binary(&ctx.config.kicad_binary, &ctx.config.kicad_cli);
 
-    let mut cmd = tokio::process::Command::new(&binary);
+    let mut cmd = std::process::Command::new(&binary);
     if let Some(project) = args["project"].as_str() {
         cmd.arg(project);
     }
 
-    // Spawn detached — we don't wait for the process to exit
-    match cmd.spawn() {
-        Ok(_child) => {
-            if wait_ready {
-                // Poll IPC until responsive or timeout
-                let addr = ctx.config.ipc_address.clone();
-                let deadline =
-                    std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
-
-                loop {
-                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                    let addr2 = addr.clone();
-                    let ok = task::spawn_blocking(move || {
-                        konnect_ipc::client::KiCadIpcClient::new(&addr2)
-                            .ping()
-                            .unwrap_or(false)
-                    })
-                    .await
-                    .unwrap_or(false);
-
-                    if ok {
-                        return Ok(CallToolResult::text(
-                            serde_json::to_string(&json!({
-                                "launched": true,
-                                "ipc_ready": true
-                            }))
-                            .unwrap(),
-                        ));
-                    }
-                    if std::time::Instant::now() >= deadline {
-                        return Ok(CallToolResult::text(
-                            serde_json::to_string(&json!({
-                                "launched": true,
-                                "ipc_ready": false,
-                                "note": "KiCAD launched but IPC not yet responsive within timeout"
-                            }))
-                            .unwrap(),
-                        ));
-                    }
-                }
-            }
-
-            Ok(CallToolResult::text(
-                serde_json::to_string(&json!({
-                    "launched": true,
-                    "ipc_ready": null
-                }))
-                .unwrap(),
-            ))
+    let mut kicad = match super::launch::spawn_independent(cmd, "KiCAD") {
+        Ok(kicad) => kicad,
+        Err(e) => {
+            return Ok(CallToolResult::error(format!(
+                "Failed to launch KiCAD ({}): {}",
+                binary, e
+            )))
         }
-        Err(e) => Ok(CallToolResult::error(format!(
-            "Failed to launch KiCAD ({}): {}",
-            binary, e
-        ))),
+    };
+
+    if !wait_ready {
+        if let Err(message) = kicad.watch(super::launch::STARTUP_WINDOW).await {
+            return Ok(CallToolResult::error(message));
+        }
+        return Ok(CallToolResult::json(&json!({
+            "launched": true,
+            "ipc_ready": null
+        })));
+    }
+
+    // Poll IPC until responsive or timeout. A KiCad that exited will never
+    // answer, so its exit ends the wait, even while a ping is in flight.
+    let addr = ctx.config.ipc_address.clone();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
+    loop {
+        if let Err(message) = kicad.watch(KICAD_IPC_POLL).await {
+            return Ok(CallToolResult::error(message));
+        }
+        let addr2 = addr.clone();
+        let ping = task::spawn_blocking(move || {
+            konnect_ipc::client::KiCadIpcClient::new(&addr2)
+                .ping()
+                .unwrap_or(false)
+        });
+        let ok = tokio::select! {
+            ok = ping => ok.unwrap_or(false),
+            message = kicad.exited() => return Ok(CallToolResult::error(message)),
+        };
+
+        if ok {
+            let board = args["project"]
+                .as_str()
+                .map(|project| Path::new(project).with_extension("kicad_pcb"));
+            let addr = addr.clone();
+            let board_ready = task::spawn_blocking(move || board_answers(&addr, board))
+                .await
+                .unwrap_or(false);
+            let mut result = json!({
+                "launched": true,
+                "ipc_ready": true,
+                "board_ready": board_ready
+            });
+            if !board_ready {
+                result["note"] = json!(
+                    "KiCad answers, but no PCB editor holds the board, so live board tools will \
+                     not work yet. Call launch_kicad_ui with board to open it."
+                );
+            }
+            return Ok(CallToolResult::json(&result));
+        }
+        if std::time::Instant::now() >= deadline {
+            return Ok(CallToolResult::json(&json!({
+                "launched": true,
+                "ipc_ready": false,
+                "note": "KiCAD launched but IPC not yet responsive within timeout"
+            })));
+        }
     }
 }
 
@@ -2143,5 +2198,190 @@ mod required_coordinate_tests {
                 "a refused copy must not touch the board"
             );
         }
+    }
+}
+
+/// `launch_kicad_ui` used to report `launched: true` for any successful
+/// `spawn()`, including a KiCad that exited at once for lack of a display
+/// (#764). `/bin/sh` stands in for KiCad and runs the `project` argument as
+/// its script, so these run on Unix only.
+#[cfg(all(test, unix))]
+mod kicad_launch_tests {
+    use crate::{mcp::handler::McpHandler, test_support::MockIpcServer, tools::ServerConfig};
+    use konnect_ipc::gen::kiapi;
+    use serde_json::{json, Value};
+    use std::time::{Duration, Instant};
+
+    /// What KiCad 10.0.6 prints, and its exit code, when started with
+    /// `DISPLAY` and `WAYLAND_DISPLAY` unset (the issue's reproduction).
+    const NO_DISPLAY: &str =
+        "echo '00:41:31: Error: Unable to initialize GTK+, is DISPLAY set properly?' >&2; exit 255\n";
+
+    /// Calls `launch_kicad_ui` through the served dispatch and returns the
+    /// result's `isError` and text.
+    async fn launch(script: &str, ipc_address: &str, arguments: Value) -> (bool, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let fake_kicad = dir.path().join("kicad.sh");
+        std::fs::write(&fake_kicad, script).unwrap();
+        let handler = McpHandler::new(ServerConfig {
+            kicad_cli: String::new(),
+            kicad_binary: "/bin/sh".into(),
+            ipc_address: ipc_address.into(),
+            project_dir: None,
+            jlcpcb_db_path: None,
+            auto_load_toolsets: true,
+            eager_toolsets: false,
+        })
+        .await
+        .unwrap();
+        let mut args = json!({"project": fake_kicad.display().to_string()});
+        args.as_object_mut()
+            .unwrap()
+            .extend(arguments.as_object().unwrap().clone());
+        let result = handler
+            .handle_message(json!({"jsonrpc":"2.0", "id":764,
+            "method":"tools/call", "params":{"name":"launch_kicad_ui","arguments":args}}))
+            .await
+            .unwrap()
+            .result
+            .unwrap();
+        (
+            result["isError"].as_bool().unwrap_or(false),
+            result["content"][0]["text"].as_str().unwrap().to_string(),
+        )
+    }
+
+    /// A KiCad endpoint that answers every request after `delay`.
+    fn ping_answered(delay: Duration) -> MockIpcServer {
+        MockIpcServer::spawn("launch-kicad", move |_| {
+            std::thread::sleep(delay);
+            kiapi::common::ApiResponse {
+                status: Some(kiapi::common::ApiResponseStatus {
+                    status: kiapi::common::ApiStatusCode::AsOk as i32,
+                    error_message: String::new(),
+                }),
+                header: None,
+                message: None,
+            }
+        })
+    }
+
+    const NOBODY: &str = "inproc://konnect-core-764-nobody-listens";
+
+    fn assert_reports_the_exit(text: &str) {
+        assert!(
+            text.starts_with("KiCAD exited during startup")
+                && text.contains("255")
+                && text.ends_with("Error: Unable to initialize GTK+, is DISPLAY set properly?"),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn kicad_that_exits_on_startup_is_not_launched() {
+        let (is_error, text) = launch(NO_DISPLAY, NOBODY, json!({"wait_ready": false})).await;
+        assert!(is_error, "{text}");
+        assert_reports_the_exit(&text);
+    }
+
+    /// The wait used to run to its timeout and then suggest a retry.
+    #[tokio::test]
+    async fn waiting_for_ipc_ends_when_kicad_exits() {
+        let started = Instant::now();
+        let (is_error, text) = launch(
+            NO_DISPLAY,
+            NOBODY,
+            json!({"wait_ready": true, "timeout_seconds": 30}),
+        )
+        .await;
+        assert!(is_error, "{text}");
+        assert_reports_the_exit(&text);
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "waited out the timeout"
+        );
+    }
+
+    /// The first ping goes out at 0.5 s and is answered at 2.5 s; KiCad
+    /// exits at 1 s, while that ping is still in flight.
+    #[tokio::test]
+    async fn kicad_that_exits_during_a_ping_is_not_ready() {
+        let slow = ping_answered(Duration::from_secs(2));
+        let (is_error, text) = launch(
+            "sleep 1; echo 'Segmentation fault' >&2; exit 139\n",
+            slow.address(),
+            json!({"wait_ready": true, "timeout_seconds": 30}),
+        )
+        .await;
+        assert!(is_error, "{text}");
+        assert!(
+            text.starts_with("KiCAD exited during startup")
+                && text.contains("139")
+                && text.ends_with("Segmentation fault"),
+            "{text}"
+        );
+        // Let the abandoned ping finish, or the runtime waits out its receive
+        // timeout on shutdown.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        drop(slow);
+    }
+
+    #[tokio::test]
+    async fn kicad_still_running_after_the_window_is_launched() {
+        let (is_error, text) = launch("sleep 3\n", NOBODY, json!({"wait_ready": false})).await;
+        assert!(!is_error, "{text}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&text).unwrap(),
+            json!({"launched": true, "ipc_ready": null})
+        );
+    }
+
+    #[tokio::test]
+    async fn kicad_that_answers_ipc_is_ready() {
+        let kicad = ping_answered(Duration::ZERO);
+        let (is_error, text) = launch(
+            "sleep 3\n",
+            kicad.address(),
+            json!({"wait_ready": true, "timeout_seconds": 10}),
+        )
+        .await;
+        assert!(!is_error, "{text}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&text).unwrap(),
+            json!({
+                "launched": true,
+                "ipc_ready": true,
+                "board_ready": false,
+                "note": "KiCad answers, but no PCB editor holds the board, so live board tools \
+                         will not work yet. Call launch_kicad_ui with board to open it."
+            })
+        );
+    }
+
+    /// A project manager answers pings and has no handler for board documents.
+    /// `ipc_ready` alone used to read as "ready for board edits".
+    #[tokio::test]
+    async fn a_project_manager_alone_is_not_board_ready() {
+        let manager = crate::tools::pcb_board::board_mock::spawn_project_manager();
+        let (is_error, text) = launch("sleep 3\n", manager.address(), json!({})).await;
+        assert!(!is_error, "{text}");
+        let result: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(result["ipc_ready"], true);
+        assert_eq!(result["board_ready"], false);
+        assert!(result["note"].as_str().unwrap().contains("board"));
+    }
+
+    #[tokio::test]
+    async fn the_projects_own_open_board_makes_it_board_ready() {
+        // The fake KiCad's project argument is `<dir>/kicad.sh`, whose board
+        // would be `kicad.kicad_pcb` beside it; only that board counts.
+        let other = std::env::temp_dir().join("konnect-other.kicad_pcb");
+        let editor =
+            crate::tools::pcb_board::board_mock::spawn_kicad_holding_board(&other, |_| None);
+        let (_, text) = launch("sleep 3\n", editor.address(), json!({})).await;
+        let result: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(result["board_ready"], false, "{text}");
+        assert!(super::board_answers(editor.address(), Some(other)));
+        assert!(super::board_answers(editor.address(), None));
     }
 }

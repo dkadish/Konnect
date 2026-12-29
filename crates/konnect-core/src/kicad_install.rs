@@ -33,6 +33,55 @@ pub fn find_gui(configured_binary: &str, configured_cli: &str) -> Option<PathBuf
         .or_else(|| gui_candidates().into_iter().find(|path| path.is_file()))
 }
 
+/// Find the standalone PCB editor of the installation Konnect is set up for.
+///
+/// An editor of a different installation than the configured one is never
+/// returned: opening a board there could upgrade its file format.
+pub fn find_pcb_editor(configured_binary: &str, configured_cli: &str) -> Option<PathBuf> {
+    let explicit = resolve_explicit_path(configured_binary);
+    let configured_explicitly = explicit.is_some();
+    let editor = explicit
+        .into_iter()
+        .chain(resolve_configured(configured_cli))
+        .chain(resolve_configured(configured_binary))
+        .find_map(|binary| pcb_editor_beside(&binary));
+    if editor.is_some() || configured_explicitly {
+        return editor;
+    }
+    gui_candidates()
+        .into_iter()
+        .filter(|path| path.is_file())
+        .find_map(|binary| pcb_editor_beside(&binary))
+}
+
+/// The PCB editor that ships with one KiCad executable: in the same directory
+/// on Linux and Windows, in an application bundle of its own on macOS, where
+/// `KiCad.app/Contents` holds `MacOS/kicad` and
+/// `Applications/pcbnew.app/Contents/MacOS/pcbnew`.
+fn pcb_editor_beside(binary: &Path) -> Option<PathBuf> {
+    let filename = if cfg!(target_os = "windows") {
+        "pcbnew.exe"
+    } else {
+        "pcbnew"
+    };
+    // A package manager's command is often a link into the installation, so
+    // look beside the link and beside what it names.
+    [Some(binary.to_path_buf()), binary.canonicalize().ok()]
+        .into_iter()
+        .flatten()
+        .filter_map(|binary| binary.parent().map(Path::to_path_buf))
+        .flat_map(|directory| {
+            let bundled = directory.parent().map(|contents| {
+                contents
+                    .join("Applications/pcbnew.app/Contents/MacOS")
+                    .join(filename)
+            });
+            [Some(directory.join(filename)), bundled]
+        })
+        .flatten()
+        .find(|path| path.is_file())
+}
+
 fn cli_candidates() -> Vec<PathBuf> {
     #[cfg(target_os = "windows")]
     {
@@ -401,5 +450,45 @@ mod tests {
 
         assert_eq!(find_cli(cli.to_str().unwrap()), Some(cli.clone()));
         assert_eq!(find_gui(gui_filename(), cli.to_str().unwrap()), Some(gui));
+    }
+
+    #[test]
+    fn the_pcb_editor_is_found_in_its_own_macos_bundle() {
+        let temp = tempfile::tempdir().unwrap();
+        let contents = temp.path().join("KiCad.app/Contents");
+        let bundle = contents.join("Applications/pcbnew.app/Contents/MacOS");
+        std::fs::create_dir_all(contents.join("MacOS")).unwrap();
+        std::fs::create_dir_all(&bundle).unwrap();
+        let kicad = contents.join("MacOS").join(gui_filename());
+        let editor = bundle.join(if cfg!(target_os = "windows") {
+            "pcbnew.exe"
+        } else {
+            "pcbnew"
+        });
+        std::fs::write(&kicad, b"").unwrap();
+        std::fs::write(&editor, b"").unwrap();
+
+        let found = find_pcb_editor(kicad.to_str().unwrap(), "").unwrap();
+        assert_eq!(
+            found.canonicalize().unwrap(),
+            editor.canonicalize().unwrap()
+        );
+    }
+
+    #[test]
+    fn the_pcb_editor_sits_beside_kicad_elsewhere_and_is_never_borrowed() {
+        let temp = tempfile::tempdir().unwrap();
+        let kicad = temp.path().join(gui_filename());
+        std::fs::write(&kicad, b"").unwrap();
+        // This machine may well have a KiCad of its own.
+        assert_eq!(find_pcb_editor(kicad.to_str().unwrap(), ""), None);
+
+        let editor = temp.path().join(if cfg!(target_os = "windows") {
+            "pcbnew.exe"
+        } else {
+            "pcbnew"
+        });
+        std::fs::write(&editor, b"").unwrap();
+        assert_eq!(find_pcb_editor(kicad.to_str().unwrap(), ""), Some(editor));
     }
 }

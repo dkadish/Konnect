@@ -669,6 +669,8 @@ fn backticked_tool_names_in_prose_exist_in_the_registry() {
         "kicad_cli",
         "kicad_binary",
         "ipc_address",
+        "ipc_ready",
+        "board_ready",
         "project_dir",
         "lib_id",
         "lib_name",

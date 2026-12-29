@@ -3180,3 +3180,59 @@ mod board_stackup {
         );
     }
 }
+
+const PROBE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The project manager, a PCB editor and a dead endpoint each say something
+/// different about one board, and only one answer means it can be edited.
+#[test]
+fn probing_a_board_tells_its_editor_from_every_other_answer() {
+    use konnect_ipc::BoardProbe;
+
+    let requested = mock_board("wanted.kicad_pcb");
+    let holding = |names: &'static [&'static str]| {
+        spawn_mock(move |_| {
+            Some(reply_with(konnect_ipc::builders::pack_any(
+                &kiapi::common::commands::GetOpenDocumentsResponse {
+                    documents: names.iter().map(|name| doc_for(name)).collect(),
+                },
+                "kiapi.common.commands.GetOpenDocumentsResponse",
+            )))
+        })
+    };
+    let probe = |address: &str| KiCadIpcClient::new(address).probe_board(&requested, PROBE_WAIT);
+
+    let editor = holding(&["other.kicad_pcb", "wanted.kicad_pcb"]);
+    assert_eq!(probe(&editor.url), BoardProbe::Open);
+
+    let other = holding(&["other.kicad_pcb"]);
+    let BoardProbe::OtherBoards(open) = probe(&other.url) else {
+        panic!("another board is a definite no");
+    };
+    assert!(open[0].contains("other.kicad_pcb"), "{open:?}");
+
+    let empty = holding(&[]);
+    assert_eq!(probe(&empty.url), BoardProbe::OtherBoards(vec![]));
+
+    let manager = spawn_mock(|_| {
+        Some(unsupported_response(
+            kiapi::common::ApiStatusCode::AsUnhandled,
+        ))
+    });
+    assert_eq!(probe(&manager.url), BoardProbe::NoPcbEditor);
+
+    let starting = spawn_mock(|_| {
+        Some(unsupported_response(
+            kiapi::common::ApiStatusCode::AsNotReady,
+        ))
+    });
+    assert!(matches!(probe(&starting.url), BoardProbe::Unanswered(_)));
+
+    let twice = holding(&["wanted.kicad_pcb", "wanted.kicad_pcb"]);
+    assert!(matches!(probe(&twice.url), BoardProbe::Unanswered(_)));
+
+    assert!(matches!(
+        probe("inproc://konnect-probe-nobody-listens"),
+        BoardProbe::Unreachable(_)
+    ));
+}
