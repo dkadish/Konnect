@@ -55,6 +55,7 @@ __pycache__/
 *.kicad_prl
 *.kicad_pro
 !crates/*/tests/fixtures/*.kicad_pro
+!crates/konnect-core/tests/fixtures/bus_by_name/bus_by_name.kicad_pro
 # Auto-generated beside the tracked bare boards (git ls-files '*.kicad_pcb').
 # Order matters: last match wins, so these must follow the negation.
 crates/konnect-ipc/tests/fixtures/live_ipc.kicad_pro

@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use crate::error::Result;
-use crate::sexp::{atom, parser, qstr, tagged, writer, SexpNode};
+use crate::sexp::{atom, parser, qstr, splice, tagged, writer, SexpNode};
 use crate::types::{At, ChangeSet};
 
 use label::{
@@ -154,13 +154,13 @@ impl Schematic {
     /// Saving to the loaded path instead performs a revision-checked commit.
     pub fn save(&self, path: impl AsRef<Path>) -> Result<()> {
         let path = path.as_ref();
-        let text = writer::write_with_indent(&self.to_sexp(), &self.indent);
+        let mut original_source = self.original_source.lock().map_err(|_| {
+            crate::error::Error::Io(std::io::Error::other(
+                "schematic revision state is unavailable after a panic",
+            ))
+        })?;
+        let text = self.render(&original_source);
         if path == self.filepath {
-            let mut original_source = self.original_source.lock().map_err(|_| {
-                crate::error::Error::Io(std::io::Error::other(
-                    "schematic revision state is unavailable after a panic",
-                ))
-            })?;
             atomic_write_revision(path, &original_source, &text)?;
             *original_source = text;
             Ok(())
@@ -178,9 +178,59 @@ impl Schematic {
     ///
     /// This is intended for revision-aware callers that prepare UUID-targeted
     /// commands from an edited candidate and commit through `konnect-sexp`.
+    ///
+    /// Items that were not edited keep the exact text they were loaded with.
     #[must_use]
     pub fn to_source(&self) -> String {
-        writer::write_with_indent(&self.to_sexp(), &self.indent)
+        let original_source = self
+            .original_source
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.render(&original_source)
+    }
+
+    /// The file text for this model: `original` with only the edited nodes
+    /// changed, or the whole model written out when that cannot be done.
+    fn render(&self, original: &str) -> String {
+        let target = self.to_sexp();
+        let model_of = |source: &str| -> Option<SexpNode> {
+            let root = parser::parse(source).ok()?;
+            Self::from_sexp(root, self.filepath.clone(), source.to_owned())
+                .ok()
+                .map(|schematic| schematic.to_sexp())
+        };
+        let spliced = model_of(original)
+            .and_then(|base| splice::splice(original, &base, &target, &self.indent))
+            // The splice is only as good as its read-back: use it when it
+            // says exactly what the model says, and never otherwise.
+            .filter(|text| model_of(text).as_ref() == Some(&target));
+        spliced.unwrap_or_else(|| {
+            eprintln!(
+                "[konnect-schematic-editor] rewriting {} in full: the edit could not be \
+                 applied to its existing text",
+                self.filepath.display()
+            );
+            self.write_model(&target, original)
+        })
+    }
+
+    /// Serialize every item from the model, ignoring the loaded text apart from
+    /// its indentation and line endings.
+    ///
+    /// Saving falls back to this. It also shows what the model alone can
+    /// reproduce, which [`to_source`](Self::to_source) hides.
+    #[must_use]
+    pub fn to_model_source(&self) -> String {
+        let original_source = self
+            .original_source
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.write_model(&self.to_sexp(), &original_source)
+    }
+
+    fn write_model(&self, model: &SexpNode, original: &str) -> String {
+        let text = writer::write_with_indent(model, &self.indent);
+        konnect_sexp::writer::with_line_endings_of(original, &text).into_owned()
     }
 
     pub fn filepath(&self) -> &Path {

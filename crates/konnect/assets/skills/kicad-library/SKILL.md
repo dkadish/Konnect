@@ -20,9 +20,11 @@ using Konnect MCP tools. ALL modifications go through MCP tools — never edit
 
 ```
 load_toolset('library')    # search_symbols, search_footprints, create_symbol, create_footprint,
+                           # edit_symbol_pin,
                            # edit_footprint_pad, set_footprint_graphics, set_footprint_metadata,
-                           # set_footprint_models, get_footprint_info, register_symbol_library,
-                           # register_footprint_library, get_symbol_info
+                           # set_footprint_models, get_footprint_info, get_symbol_info,
+                           # set_symbol_properties
+load_toolset('library_tables') # register, unregister and list libraries
 load_toolset('pcb_components') # update_footprints_from_library for placed instances
 ```
 
@@ -212,6 +214,25 @@ Optional but recommended:
 - `MPN` — Manufacturer part number
 - `Description` — Short text description
 
+`create_symbol` writes all of these. Pass `footprint`, `description`,
+`keywords`, `fp_filters` and custom fields such as `MPN` and `LCSC` in
+`fields`. To fill them in on a symbol that already exists, call
+`set_symbol_properties`:
+
+```
+set_symbol_properties(
+  library_path="MyProject.kicad_sym", symbol_name="TPS7A02",
+  footprint="Package_TO_SOT_SMD:SOT-23-5",
+  description="200 mA LDO",
+  keywords="ldo regulator",
+  fp_filters=["SOT?23*"],
+  fields={"MPN": "TPS7A0233PDBVR", "LCSC": "C2862740"}
+)
+```
+
+It changes only the fields you pass. An empty `keywords` or `fp_filters`
+removes that property.
+
 ### Symbol Layout Guidelines
 
 - Pin 1 indicator (dot or bar) on the symbol body
@@ -359,6 +380,10 @@ set_footprint_metadata(
   renumber one or every matching direct-child pad atomically.
 - Use `edit_footprint_pad` with `zone_connect` (`solid`, `thermal`, `none`) to
   override how zones connect to one pad, or `inherited` to remove the override.
+- Use `edit_footprint_pad` with `chamfer_corners`, `chamfer_ratio`,
+  `roundrect_rratio` or `rotation` to change a pad's corners or angle. Pass
+  `pads=[{pad_number, ...}, ...]` to edit several pads in one call: all edits are
+  written or none, so prefer it for renumbering or mirroring a pad row.
 
 ### Existing Footprint 3D Models
 
@@ -403,6 +428,18 @@ register_footprint_library(nickname, library_path, scope?, project?, replace_exi
 - Set `replace_existing=true` to update a stale URI for that nickname in place.
 - Project-local and same-repository sibling libraries are written as portable
   `${KIPRJMOD}` URIs; existing options, descriptions, and unrelated entries are preserved.
+
+### Remove a Library Entry
+
+```
+unregister_symbol_library(nickname, scope?, project?)
+unregister_footprint_library(nickname, scope?, project?)
+```
+
+- Removes one table entry; the library file or folder is not deleted.
+- The response says whether the nickname is still in use: `true` means saved
+  schematics or boards still refer to it (the files are listed), `null` means not
+  everything could be checked.
 
 ### Scope
 
@@ -481,6 +518,6 @@ Dimension format: `LxW` in mm (body dimensions, not pad-to-pad).
 7. **Mark pin 1 clearly** — both on symbol and footprint silkscreen
 8. **Use project scope by default** — avoid polluting global libraries
 9. **Name footprints per IPC** — consistent naming helps future reuse
-10. **Load toolsets first** — check `get_active_toolsets()` and load `library` before starting
+10. **Load toolsets first** — check `get_active_toolsets()` and load `library` before starting, and `library_tables` to register a library
 11. **Use layer-scoped graphic edits deliberately** — `replace` and `delete` affect every
     supported primitive on the selected layer

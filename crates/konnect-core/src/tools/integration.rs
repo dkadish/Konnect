@@ -1318,9 +1318,9 @@ impl DatasheetTargetError {
 fn direct_property_values(node: &SexpNode, name: &str) -> Vec<String> {
     node.find_all("property")
         .into_iter()
-        .filter(|property| property.get(1).and_then(SexpNode::as_str) == Some(name))
-        .filter_map(|property| property.get(2).and_then(SexpNode::as_str))
-        .map(ToOwned::to_owned)
+        .filter_map(SexpNode::property_entry)
+        .filter(|entry| entry.0 == name)
+        .map(|entry| entry.1.to_owned())
         .collect()
 }
 

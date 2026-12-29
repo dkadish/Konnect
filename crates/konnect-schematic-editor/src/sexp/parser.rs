@@ -1,7 +1,20 @@
 use super::SexpNode;
 use crate::error::{Error, Result};
 
+/// Byte range of a node in the source it was parsed from. `children` lines up
+/// one to one with [`SexpNode::children`].
+#[derive(Debug, Clone)]
+pub struct Span {
+    pub start: usize,
+    pub end: usize,
+    pub children: Vec<Span>,
+}
+
 pub fn parse(input: &str) -> Result<SexpNode> {
+    parse_with_spans(input).map(|(node, _)| node)
+}
+
+pub fn parse_with_spans(input: &str) -> Result<(SexpNode, Span)> {
     let bytes = input.as_bytes();
     let mut pos = 0usize;
     skip_ws(bytes, &mut pos);
@@ -14,22 +27,30 @@ fn skip_ws(b: &[u8], pos: &mut usize) {
     }
 }
 
-fn parse_node(b: &[u8], pos: &mut usize) -> Result<SexpNode> {
+fn parse_node(b: &[u8], pos: &mut usize) -> Result<(SexpNode, Span)> {
     skip_ws(b, pos);
+    let start = *pos;
     if *pos >= b.len() {
         return Err(Error::Parse {
             pos: *pos,
             msg: "Unexpected end of input".into(),
         });
     }
-    match b[*pos] {
-        b'(' => parse_list(b, pos),
-        b'"' => parse_string(b, pos),
-        _ => parse_atom(b, pos),
-    }
+    let mut children = Vec::new();
+    let node = match b[*pos] {
+        b'(' => parse_list(b, pos, &mut children)?,
+        b'"' => parse_string(b, pos)?,
+        _ => parse_atom(b, pos)?,
+    };
+    let span = Span {
+        start,
+        end: *pos,
+        children,
+    };
+    Ok((node, span))
 }
 
-fn parse_list(b: &[u8], pos: &mut usize) -> Result<SexpNode> {
+fn parse_list(b: &[u8], pos: &mut usize, spans: &mut Vec<Span>) -> Result<SexpNode> {
     *pos += 1; // consume '('
     let mut children = Vec::new();
     loop {
@@ -44,7 +65,9 @@ fn parse_list(b: &[u8], pos: &mut usize) -> Result<SexpNode> {
             *pos += 1;
             break;
         }
-        children.push(parse_node(b, pos)?);
+        let (child, span) = parse_node(b, pos)?;
+        children.push(child);
+        spans.push(span);
     }
     Ok(SexpNode::List(children))
 }
