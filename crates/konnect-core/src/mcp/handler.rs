@@ -2019,6 +2019,86 @@ mod schema_validation_dispatch_tests {
     }
 
     #[tokio::test]
+    async fn a_malformed_item_of_pads_is_refused_without_changing_the_file() {
+        let handler = handler().await;
+        let directory = tempfile::tempdir().unwrap();
+        let footprint = directory.path().join("PadShapes.kicad_mod");
+        let source = include_str!("../../tests/fixtures/pad_shapes_kicad10.kicad_mod");
+        std::fs::write(&footprint, source).unwrap();
+
+        for (item, field) in [
+            (json!({"pad_number": "2", "chamfer": []}), "pads[1].chamfer"),
+            (
+                json!({"pad_number": "2", "chamfer_corners": ["left"]}),
+                "pads[1].chamfer_corners[0]",
+            ),
+            (
+                json!({"pad_number": "2", "roundrect_rratio": 0.6}),
+                "pads[1].roundrect_rratio",
+            ),
+        ] {
+            assert_invalid_field(
+                &handler,
+                "edit_footprint_pad",
+                json!({
+                    "footprint_path": footprint.display().to_string(),
+                    "pads": [{"pad_number": "1", "x": 9.0}, item]
+                }),
+                field,
+            )
+            .await;
+        }
+        assert_invalid_field(
+            &handler,
+            "edit_footprint_pad",
+            json!({"footprint_path": footprint.display().to_string(), "x": 9.0}),
+            "pad_number",
+        )
+        .await;
+        assert_eq!(std::fs::read_to_string(&footprint).unwrap(), source);
+    }
+
+    #[tokio::test]
+    async fn edit_symbol_pin_is_served_and_its_schema_refuses_before_writing() {
+        let handler = handler().await;
+        let directory = tempfile::tempdir().unwrap();
+        let library = directory.path().join("Parts.kicad_sym");
+        let source = include_str!("../../tests/fixtures/edit_symbol_pin_kicad10.kicad_sym");
+        std::fs::write(&library, source).unwrap();
+        let args = |key: &str, value: Value| {
+            let mut args = json!({
+                "library_path": library.display().to_string(),
+                "symbol_name": "PART",
+                "pin_number": "2"
+            });
+            args[key] = value;
+            args
+        };
+
+        for (key, value) in [
+            ("type", json!("not_connected")),
+            ("style", json!("wavy")),
+            ("angle", json!(45)),
+            ("length", json!(-1)),
+            ("unit", json!(1.5)),
+            ("number", json!("9")),
+        ] {
+            assert_invalid_field(&handler, "edit_symbol_pin", args(key, value), key).await;
+        }
+        assert_eq!(std::fs::read_to_string(&library).unwrap(), source);
+
+        // `90.0` is the same number as the enum's `90`.
+        let (result, _, _) = handler
+            .dispatch_tool("edit_symbol_pin", &args("angle", json!(90.0)))
+            .await;
+        assert!(!result.is_error, "{result:?}");
+        assert_eq!(
+            std::fs::read_to_string(&library).unwrap(),
+            source.replace("(at -7.62 -2.54 0)", "(at -7.62 -2.54 90)")
+        );
+    }
+
+    #[tokio::test]
     async fn an_omitted_pad_zone_connect_is_left_alone_and_null_is_refused() {
         let handler = handler().await;
         let directory = tempfile::tempdir().unwrap();

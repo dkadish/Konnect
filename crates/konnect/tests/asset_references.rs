@@ -718,6 +718,10 @@ fn backticked_tool_names_in_prose_exist_in_the_registry() {
         "unmatched_footprints",
         // Structured hierarchy-audit response field, not a callable tool.
         "sheet_instance_path",
+        // Structured design-review response fields, not callable tools.
+        "findings_by_rule",
+        "findings_page",
+        "next_offset",
         // Structured placement-score response field, not a callable tool.
         "interface_filter_caps",
         "decoupling_associations",
