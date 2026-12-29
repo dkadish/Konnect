@@ -1,4 +1,5 @@
-//! `library` toolset — create and manage footprints, symbols, and KiCAD library tables.
+//! `library` toolset — create and manage footprints and symbols — and
+//! `library_tables`, the entries of the KiCAD library tables.
 //!
 //! Operations are file-based (S-expression manipulation + directory scanning).
 //! No IPC or kicad-cli is required for most tools.
@@ -6,7 +7,9 @@
 use crate::mcp::error::ToolErrorKind;
 use crate::mcp::protocol::CallToolResult;
 use crate::tool;
-use crate::tools::{get_path, require_array, require_str, ToolContext, ToolDef};
+use crate::tools::footprint_metadata::quote_string;
+use crate::tools::{get_path, opt_u32, require_array, require_str, ToolContext, ToolDef};
+use anyhow::Context;
 use konnect_schematic_editor::types::fmt_f64;
 use konnect_sexp::parser::{parse_sexp, SexpNode};
 use konnect_sexp::writer::{
@@ -85,6 +88,87 @@ fn pin_item_schema(type_desc: &str, require_xy: bool) -> serde_json::Value {
     })
 }
 
+/// The arguments of one pad edit, shared by `edit_footprint_pad`'s top level
+/// and the items of its `pads` array.
+fn pad_edit_properties() -> serde_json::Value {
+    json!({
+        "pad_number": { "type": "string", "description": "Pad number to edit" },
+        "new_number": { "type": "string", "description": "New pad number (optional; duplicate destination numbers are allowed)" },
+        "match_all": { "type": "boolean", "description": "Edit every direct-child pad with pad_number instead of only the first match", "default": false },
+        "x": { "type": "number", "description": "New X position in mm (optional)" },
+        "y": { "type": "number", "description": "New Y position in mm (optional)" },
+        "rotation": { "type": "number", "description": "New pad rotation in degrees, counter-clockwise (optional)" },
+        "width": { "type": "number", "description": "New pad width in mm (optional)" },
+        "height": { "type": "number", "description": "New pad height in mm (optional)" },
+        "shape": {
+            "type": "string",
+            "enum": ["circle", "rect", "oval", "roundrect"],
+            "description": "New standard pad shape (optional). roundrect gets a valid default corner ratio when needed."
+        },
+        "roundrect_rratio": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 0.5,
+            "description": "New corner radius as a ratio of the pad's shorter side (0..0.5, optional). The pad must be a roundrect, or become one with shape='roundrect'."
+        },
+        "chamfer_corners": {
+            "type": "array",
+            "items": { "type": "string", "enum": PAD_CHAMFER_CORNERS },
+            "description": "The complete new set of chamfered corners, named as seen before the pad's rotation (optional). [] removes the chamfer. The pad must be a roundrect, or become one with shape='roundrect'; use roundrect_rratio=0 to keep the other corners square."
+        },
+        "chamfer_ratio": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "maximum": 0.5,
+            "description": "New chamfer size as a ratio of the pad's shorter side (above 0, up to 0.5; optional). A pad that gets its first chamfer without one uses 0.2."
+        },
+        "drill": { "type": "number", "description": "New drill diameter in mm (optional)" },
+        "zone_connect": {
+            "type": "string",
+            "enum": ["inherited", "solid", "thermal", "none"],
+            "description": "How copper zones connect to this pad (optional; omit it to leave the pad as it is). 'solid', 'thermal' and 'none' write the pad's own override; 'inherited' removes it so the pad follows its footprint and zone settings."
+        }
+    })
+}
+
+fn edit_footprint_pad_schema() -> serde_json::Value {
+    let mut properties = pad_edit_properties();
+    properties["footprint_path"] =
+        json!({ "type": "string", "description": "Path to .kicad_mod file" });
+    properties["pads"] = json!({
+        "type": "array",
+        "minItems": 1,
+        "description": "Edit several pads in one call, instead of pad_number and the arguments beside it. Every pad_number is looked up in the file as it was before the call, so numbers and positions can be swapped. A pad may be selected only once.",
+        "items": {
+            "type": "object",
+            "properties": pad_edit_properties(),
+            "required": ["pad_number"]
+        }
+    });
+    json!({
+        "type": "object",
+        "properties": properties,
+        "required": ["footprint_path"]
+    })
+}
+
+fn unregister_library_schema() -> serde_json::Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "nickname": { "type": "string", "description": "Library nickname to remove" },
+            "scope": {
+                "type": "string",
+                "enum": ["global", "project"],
+                "description": "Table to remove the entry from",
+                "default": "project"
+            },
+            "project": { "type": "string", "description": "Path to the .kicad_pro file, or to the project directory that holds it. Required for project scope; with global scope it is optional and names the project to check for remaining uses." }
+        },
+        "required": ["nickname"]
+    })
+}
+
 pub fn tools() -> Vec<ToolDef> {
     let mut tools = vec![
         tool!(
@@ -94,7 +178,7 @@ pub fn tools() -> Vec<ToolDef> {
                 "type": "object",
                 "properties": {
                     "output": { "type": "string", "description": "Output .kicad_mod file path" },
-                    "name": { "type": "string", "description": "Footprint name" },
+                    "name": { "type": "string", "description": "Footprint name. KiCad does not allow % $ < > \" \\ / : in it." },
                     "description": { "type": "string", "description": "Footprint description (optional)" },
                     "pads": {
                         "type": "array",
@@ -151,74 +235,12 @@ pub fn tools() -> Vec<ToolDef> {
         ),
         tool!(
             "edit_footprint_pad",
-            "Edit the size, shape, position, drill, or zone connection of a pad in an existing .kicad_mod footprint file.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "footprint_path": { "type": "string", "description": "Path to .kicad_mod file" },
-                    "pad_number": { "type": "string", "description": "Pad number to edit" },
-                    "new_number": { "type": "string", "description": "New pad number (optional; duplicate destination numbers are allowed)" },
-                    "match_all": { "type": "boolean", "description": "Edit every direct-child pad with pad_number instead of only the first match", "default": false },
-                    "x": { "type": "number", "description": "New X position in mm (optional)" },
-                    "y": { "type": "number", "description": "New Y position in mm (optional)" },
-                    "width": { "type": "number", "description": "New pad width in mm (optional)" },
-                    "height": { "type": "number", "description": "New pad height in mm (optional)" },
-                    "shape": {
-                        "type": "string",
-                        "enum": ["circle", "rect", "oval", "roundrect"],
-                        "description": "New standard pad shape (optional). roundrect gets a valid default corner ratio when needed."
-                    },
-                    "drill": { "type": "number", "description": "New drill diameter in mm (optional)" },
-                    "zone_connect": {
-                        "type": "string",
-                        "enum": ["inherited", "solid", "thermal", "none"],
-                        "description": "How copper zones connect to this pad (optional; omit it to leave the pad as it is). 'solid', 'thermal' and 'none' write the pad's own override; 'inherited' removes it so the pad follows its footprint and zone settings."
-                    }
-                },
-                "required": ["footprint_path", "pad_number"]
-            }),
+            "Edit the size, shape, chamfer, corner radius, position, rotation, drill, or zone \
+             connection of pads in an existing .kicad_mod footprint file. Give pad_number and the \
+             changes for one pad, or `pads` to edit several at once: either all edits are written \
+             or none.",
+            edit_footprint_pad_schema(),
             |args, ctx| async move { handle_edit_footprint_pad(args, ctx).await }
-        ),
-        tool!(
-            "register_footprint_library",
-            "Register a local footprint library directory in the KiCAD global or project library table.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "library_path": { "type": "string", "description": "Path to .pretty directory" },
-                    "nickname": { "type": "string", "description": "Library nickname" },
-                    "scope": {
-                        "type": "string",
-                        "description": "Scope: 'global' or 'project'",
-                        "default": "project"
-                    },
-                    "project": { "type": "string", "description": "Path to the .kicad_pro file, or to the project directory that holds it (required for project scope)" },
-                    "replace_existing": {
-                        "type": "boolean",
-                        "description": "Replace the URI of an existing nickname instead of leaving it unchanged",
-                        "default": false
-                    }
-                },
-                "required": ["library_path", "nickname"]
-            }),
-            |args, ctx| async move { handle_register_footprint_library(args, ctx).await }
-        ),
-        tool!(
-            "list_footprint_libraries",
-            "List all registered footprint libraries (global and optionally project-level).",
-            json!({
-                "type": "object",
-                "properties": {
-                    "project": { "type": "string", "description": "Path to .kicad_pro to include project libraries (optional)" },
-                    "scope": {
-                        "type": "string",
-                        "description": "Scope: 'global', 'project', or 'all'",
-                        "default": "all"
-                    }
-                },
-                "required": []
-            }),
-            |args, ctx| async move { handle_list_footprint_libraries(args, ctx).await }
         ),
         tool!(
             "create_symbol",
@@ -231,11 +253,11 @@ pub fn tools() -> Vec<ToolDef> {
              unit) to draw a conventional op-amp triangle or logic-gate body instead. With a \
              glyph, pins auto-place by their `type` (inputs left in the order listed top-to- \
              bottom, output right, power top/bottom) and their x/y are ignored.",
-            json!({
+            super::symbol_fields::with_field_schema(json!({
                 "type": "object",
                 "properties": {
                     "library_path": { "type": "string", "description": "Path to .kicad_sym library file" },
-                    "name": { "type": "string", "description": "Symbol name" },
+                    "name": { "type": "string", "description": "Symbol name. KiCad reserves \", \\, :, < and > here and stores them as tokens such as {colon}; the response gives the stored name, which is the one to use in a lib_id." },
                     "reference_prefix": { "type": "string", "description": "Default reference prefix (e.g. 'U')" },
                     "value": { "type": "string", "description": "Default value string" },
                     "datasheet": { "type": "string", "description": "Datasheet URL or path (default empty). A '~' is written as an empty string — carrying it fails ERC's library-match check." },
@@ -280,12 +302,60 @@ pub fn tools() -> Vec<ToolDef> {
                     }
                 },
                 "required": ["library_path", "name", "reference_prefix"]
-            }),
+            })),
             |args, ctx| async move { handle_create_symbol(args, ctx).await }
         ),
         tool!(
+            "edit_symbol_pin",
+            "Edit the name, number, electrical type, graphic style, position, angle, or length \
+             of one pin of an existing symbol in a .kicad_sym library file. Everything else in \
+             the file is left byte-for-byte as it was. Symbols already placed in a schematic keep \
+             their own copy: run update_symbols_from_library afterwards.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "library_path": { "type": "string", "description": "Path to .kicad_sym library file" },
+                    "symbol_name": { "type": "string", "description": "Name of the symbol that owns the pin. A derived symbol has no pins of its own; edit the symbol it extends." },
+                    "pin_number": { "type": "string", "description": "Current number of the pin to edit" },
+                    "unit": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Unit that owns the pin (1 = unit A; 0 = common to all units). Needed only when the pin number occurs in more than one unit."
+                    },
+                    "body_style": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Body style that owns the pin (1 = standard, 2 = alternate/De Morgan; 0 = common to all). Needed only when the symbol draws the pin in more than one body style; each drawing is a separate pin."
+                    },
+                    "new_number": { "type": "string", "description": "New pin number (optional)" },
+                    "name": { "type": "string", "description": "New pin name (optional)" },
+                    "type": {
+                        "type": "string",
+                        "enum": ALLOWED_PIN_ELECTRICAL_TYPES,
+                        "description": "New electrical type (optional). Note: NC pins are 'no_connect' (not 'not_connected')."
+                    },
+                    "style": {
+                        "type": "string",
+                        "enum": PIN_GRAPHIC_STYLES,
+                        "description": "New graphic style (optional)"
+                    },
+                    "x": { "type": "number", "description": "New X position of the pin's connection point in symbol-local mm (optional). Written exactly as given." },
+                    "y": { "type": "number", "description": "New Y position of the pin's connection point in symbol-local mm, up is positive (optional). Written exactly as given." },
+                    "angle": {
+                        "type": "number",
+                        "enum": [0, 90, 180, 270],
+                        "description": "New direction in degrees from the connection point to the body: 0 = right, 90 = up, 180 = left, 270 = down (optional)"
+                    },
+                    "length": { "type": "number", "minimum": 0, "description": "New pin length in mm (optional)" }
+                },
+                "required": ["library_path", "symbol_name", "pin_number"]
+            }),
+            |args, ctx| async move { handle_edit_symbol_pin(args, ctx).await }
+        ),
+        tool!(
             "delete_symbol",
-            "Delete a symbol definition from a .kicad_sym library file.",
+            "Delete a symbol definition from a .kicad_sym library file. Refused, naming them, while \
+             other symbols extend it.",
             json!({
                 "type": "object",
                 "properties": {
@@ -296,6 +366,7 @@ pub fn tools() -> Vec<ToolDef> {
             }),
             |args, ctx| async move { handle_delete_symbol(args, ctx).await }
         ),
+        super::symbol_fields::tool(),
         tool!(
             "list_symbols_in_library",
             "List all symbol names defined in a .kicad_sym library file.",
@@ -308,49 +379,6 @@ pub fn tools() -> Vec<ToolDef> {
                 "required": ["library_path"]
             }),
             |args, ctx| async move { handle_list_symbols_in_library(args, ctx).await }
-        ),
-        tool!(
-            "register_symbol_library",
-            "Register a .kicad_sym library file in the KiCAD global or project symbol table. \
-             Reports whether the entry was inserted, left unchanged, or updated — an existing \
-             nickname is kept as-is unless replace_existing is set.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "library_path": { "type": "string", "description": "Path to .kicad_sym file" },
-                    "nickname": { "type": "string", "description": "Library nickname" },
-                    "scope": {
-                        "type": "string",
-                        "description": "Scope: 'global' or 'project'",
-                        "default": "project"
-                    },
-                    "project": { "type": "string", "description": "Path to the .kicad_pro file, or to the project directory that holds it (required for project scope)" },
-                    "replace_existing": {
-                        "type": "boolean",
-                        "description": "Replace the URI of an existing nickname instead of leaving it unchanged",
-                        "default": false
-                    }
-                },
-                "required": ["library_path", "nickname"]
-            }),
-            |args, ctx| async move { handle_register_symbol_library(args, ctx).await }
-        ),
-        tool!(
-            "list_symbol_libraries",
-            "List all registered symbol libraries (global and optionally project-level).",
-            json!({
-                "type": "object",
-                "properties": {
-                    "project": { "type": "string", "description": "Path to .kicad_pro to include project libraries (optional)" },
-                    "scope": {
-                        "type": "string",
-                        "description": "Scope: 'global', 'project', or 'all'",
-                        "default": "all"
-                    }
-                },
-                "required": []
-            }),
-            |args, ctx| async move { handle_list_symbol_libraries(args, ctx).await }
         ),
         tool!(
             "search_symbols",
@@ -386,7 +414,7 @@ pub fn tools() -> Vec<ToolDef> {
                 "type": "object",
                 "properties": {
                     "footprint_path": { "type": "string", "description": "Path to .kicad_mod file, OR 'Library:Footprint' identifier" },
-                    "project": { "type": "string", "description": "Path to a .kicad_pro used to resolve project libraries (optional)" },
+                    "project": { "type": "string", "description": "Path to the .kicad_pro file, or to the project directory that holds it, used to resolve project libraries (optional)" },
                     "include_pads": { "type": "boolean", "description": "Include typed pad geometry in footprint-local coordinates", "default": false },
                     "include_graphics": { "type": "boolean", "description": "Include supported top-level footprint graphics in the response", "default": false },
                     "graphics_layer": { "type": "string", "description": "Return graphics only from this canonical KiCad layer; implies include_graphics" }
@@ -442,6 +470,119 @@ pub fn tools() -> Vec<ToolDef> {
         tools.insert(after_create_footprint + offset, tool);
     }
     tools
+}
+
+/// The `library_tables` toolset: entries of the `sym-lib-table` and `fp-lib-table`
+/// files, as opposed to what is inside a library.
+pub fn table_tools() -> Vec<ToolDef> {
+    vec![
+        tool!(
+            "register_footprint_library",
+            "Register a local footprint library directory in the KiCAD global or project library table.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "library_path": { "type": "string", "description": "Path to .pretty directory" },
+                    "nickname": { "type": "string", "description": "Library nickname" },
+                    "scope": {
+                        "type": "string",
+                        "enum": ["global", "project"],
+                        "description": "Scope: 'global' or 'project'",
+                        "default": "project"
+                    },
+                    "project": { "type": "string", "description": "Path to the .kicad_pro file, or to the project directory that holds it (required for project scope)" },
+                    "replace_existing": {
+                        "type": "boolean",
+                        "description": "Replace the URI of an existing nickname instead of leaving it unchanged",
+                        "default": false
+                    }
+                },
+                "required": ["library_path", "nickname"]
+            }),
+            |args, ctx| async move { handle_register_footprint_library(args, ctx).await }
+        ),
+        tool!(
+            "unregister_footprint_library",
+            "Remove one footprint library entry, by nickname, from the KiCad global or project \
+             library table. The library itself is not deleted and every other entry is left as it \
+             was. `in_use` reports whether saved project files still refer to the nickname; this \
+             does not block the removal.",
+            unregister_library_schema(),
+            |args, ctx| async move { handle_unregister_footprint_library(args, ctx).await }
+        ),
+        tool!(
+            "list_footprint_libraries",
+            "List all registered footprint libraries (global and optionally project-level).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string", "description": "Path to the .kicad_pro file, or to the project directory that holds it, to include project libraries (optional)" },
+                    "scope": {
+                        "type": "string",
+                        "enum": ["global", "project", "all"],
+                        "description": "Scope: 'global', 'project', or 'all'",
+                        "default": "all"
+                    }
+                },
+                "required": []
+            }),
+            |args, ctx| async move { handle_list_footprint_libraries(args, ctx).await }
+        ),
+        tool!(
+            "register_symbol_library",
+            "Register a .kicad_sym library file in the KiCAD global or project symbol table. \
+             Reports whether the entry was inserted, left unchanged, or updated — an existing \
+             nickname is kept as-is unless replace_existing is set.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "library_path": { "type": "string", "description": "Path to .kicad_sym file" },
+                    "nickname": { "type": "string", "description": "Library nickname" },
+                    "scope": {
+                        "type": "string",
+                        "enum": ["global", "project"],
+                        "description": "Scope: 'global' or 'project'",
+                        "default": "project"
+                    },
+                    "project": { "type": "string", "description": "Path to the .kicad_pro file, or to the project directory that holds it (required for project scope)" },
+                    "replace_existing": {
+                        "type": "boolean",
+                        "description": "Replace the URI of an existing nickname instead of leaving it unchanged",
+                        "default": false
+                    }
+                },
+                "required": ["library_path", "nickname"]
+            }),
+            |args, ctx| async move { handle_register_symbol_library(args, ctx).await }
+        ),
+        tool!(
+            "unregister_symbol_library",
+            "Remove one symbol library entry, by nickname, from the KiCad global or project \
+             library table. The library itself is not deleted and every other entry is left as it \
+             was. `in_use` reports whether saved project files still refer to the nickname; this \
+             does not block the removal.",
+            unregister_library_schema(),
+            |args, ctx| async move { handle_unregister_symbol_library(args, ctx).await }
+        ),
+        tool!(
+            "list_symbol_libraries",
+            "List all registered symbol libraries (global and optionally project-level).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string", "description": "Path to the .kicad_pro file, or to the project directory that holds it, to include project libraries (optional)" },
+                    "scope": {
+                        "type": "string",
+                        "enum": ["global", "project", "all"],
+                        "description": "Scope: 'global', 'project', or 'all'",
+                        "default": "all"
+                    }
+                },
+                "required": []
+            }),
+            |args, ctx| async move { handle_list_symbol_libraries(args, ctx).await }
+        ),
+    ]
 }
 
 // ─── Handlers ─────────────────────────────────────────────────────────────────
@@ -598,8 +739,8 @@ fn build_model_sexp(args: &serde_json::Value) -> String {
     let (sx, sy, sz) = xyz("scale", 1.0);
     let (rx, ry, rz) = xyz("rotate", 0.0);
     format!(
-        "\n  (model \"{}\"\n    (offset (xyz {} {} {}))\n    (scale (xyz {} {} {}))\n    (rotate (xyz {} {} {}))\n  )",
-        path, ox, oy, oz, sx, sy, sz, rx, ry, rz
+        "\n  (model {}\n    (offset (xyz {} {} {}))\n    (scale (xyz {} {} {}))\n    (rotate (xyz {} {} {}))\n  )",
+        quote_string(path), ox, oy, oz, sx, sy, sz, rx, ry, rz
     )
 }
 
@@ -712,8 +853,8 @@ fn build_footprint_graphics(args: &serde_json::Value, name: &str, pads: &[PadGeo
         cx, cmin_y - 1.0
     ));
     s.push_str(&format!(
-        "\n  (fp_text value \"{}\" (at {:.4} {:.4} 0) (layer \"F.Fab\") (effects (font (size 1 1) (thickness 0.15))))",
-        name, cx, cmax_y + 1.0
+        "\n  (fp_text value {} (at {:.4} {:.4} 0) (layer \"F.Fab\") (effects (font (size 1 1) (thickness 0.15))))",
+        quote_string(name), cx, cmax_y + 1.0
     ));
 
     s
@@ -733,6 +874,14 @@ async fn handle_create_footprint(
         Ok(v) => v,
         Err(e) => return Ok(e),
     };
+    // KiCad's own rule (`FOOTPRINT::IsLibNameValid`). Unlike a symbol name, a
+    // footprint name has no token form that could stand in for these.
+    if name.contains(|c: char| c.is_control() || "%$<>\"\\/:".contains(c)) {
+        return Ok(invalid_library_argument(
+            "name",
+            "KiCad does not allow % $ < > \" \\ / : or control characters in a footprint name",
+        ));
+    }
     let description = args["description"].as_str().unwrap_or("");
 
     let pads_val = match require_array(args, "pads") {
@@ -817,8 +966,16 @@ async fn handle_create_footprint(
         };
 
         pad_sexp.push_str(&format!(
-            "\n  (pad \"{}\" {} {} {} (size {} {}) {} {} {})",
-            number, pad_type, shape, at, w, h, layers, drill_sexp, roundrect_ratio
+            "\n  (pad {} {} {} {} (size {} {}) {} {} {})",
+            quote_string(&number),
+            pad_type,
+            shape,
+            at,
+            w,
+            h,
+            layers,
+            drill_sexp,
+            roundrect_ratio
         ));
         pad_geoms.push(PadGeom {
             number,
@@ -845,8 +1002,8 @@ async fn handle_create_footprint(
     };
 
     let content = format!(
-        "(footprint \"{}\"\n  (version 20240108)\n  (generator \"konnect\")\n  (layer \"F.Cu\")\n  (descr \"{}\")\n  (attr {}){}{}{}\n)",
-        name, description, attr, pad_sexp, graphics, model_sexp
+        "(footprint {}\n  (version 20240108)\n  (generator \"konnect\")\n  (layer \"F.Cu\")\n  (descr {})\n  (attr {}){}{}{}\n)",
+        quote_string(name), quote_string(description), attr, pad_sexp, graphics, model_sexp
     );
 
     // Ensure parent directory exists
@@ -900,83 +1057,271 @@ fn validate_footprint_pad_items(pads: &[serde_json::Value]) -> Result<(), CallTo
     Ok(())
 }
 
+/// Corners a pad can chamfer, in the order KiCad writes them.
+const PAD_CHAMFER_CORNERS: [&str; 4] = ["top_left", "top_right", "bottom_left", "bottom_right"];
+
+/// Chamfer ratio for a pad that gets its first chamfer without one.
+const DEFAULT_PAD_CHAMFER_RATIO: f64 = 0.2;
+
+/// One pad edit: the top-level arguments of `edit_footprint_pad`, or one item
+/// of its `pads` array.
+struct PadEdit<'a> {
+    args: &'a serde_json::Value,
+    /// Prefix that names this edit's arguments in an error.
+    path: String,
+    pad_number: &'a str,
+    new_number: Option<&'a str>,
+    match_all: bool,
+    shape: Option<&'a str>,
+    zone_connect: Option<PadZoneConnect>,
+    rotation: Option<f64>,
+    roundrect_rratio: Option<f64>,
+    chamfer_ratio: Option<f64>,
+    chamfer_corners: Option<Vec<&'static str>>,
+}
+
+impl<'a> PadEdit<'a> {
+    fn parse(args: &'a serde_json::Value, path: String) -> Result<Self, CallToolResult> {
+        let invalid =
+            |key: &str, reason: String| invalid_library_argument(&format!("{path}{key}"), reason);
+        let number = |key: &str| match args.get(key) {
+            None | Some(serde_json::Value::Null) => Ok(None),
+            Some(value) => match value.as_f64() {
+                Some(value) => Ok(Some(value)),
+                None => Err(invalid(key, "must be a number when supplied".to_string())),
+            },
+        };
+
+        let Some(pad_number) = args["pad_number"].as_str() else {
+            return Err(invalid("pad_number", "missing or not a string".to_string()));
+        };
+        let new_number = match args.get("new_number") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(value) => match value.as_str() {
+                Some(number) => Some(number),
+                None => {
+                    return Err(invalid(
+                        "new_number",
+                        "must be a string when supplied".to_string(),
+                    ))
+                }
+            },
+        };
+        let match_all = match args.get("match_all") {
+            None | Some(serde_json::Value::Null) => false,
+            Some(value) => match value.as_bool() {
+                Some(match_all) => match_all,
+                None => {
+                    return Err(invalid(
+                        "match_all",
+                        "must be a boolean when supplied".to_string(),
+                    ))
+                }
+            },
+        };
+        let shape = match args.get("shape") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(value) => match value.as_str() {
+                Some(shape) if matches!(shape, "circle" | "rect" | "oval" | "roundrect") => {
+                    Some(shape)
+                }
+                Some(shape) => {
+                    return Err(invalid(
+                        "shape",
+                        format!(
+                            "unsupported standard shape '{shape}'; expected circle, rect, oval, or roundrect"
+                        ),
+                    ))
+                }
+                None => return Err(invalid("shape", "must be a string when supplied".to_string())),
+            },
+        };
+        // Omission leaves the pad as it is; null is not a value the schema accepts, so it is refused here too.
+        let zone_connect = match args.get("zone_connect") {
+            None => None,
+            Some(value) => match value.as_str() {
+                Some(name) => match PadZoneConnect::parse(name) {
+                    Some(zone_connect) => Some(zone_connect),
+                    None => {
+                        return Err(invalid(
+                            "zone_connect",
+                            format!(
+                                "unsupported zone connection '{name}'; expected inherited, solid, thermal, or none"
+                            ),
+                        ))
+                    }
+                },
+                None => {
+                    return Err(invalid("zone_connect", "must be a string when supplied".to_string()))
+                }
+            },
+        };
+        let roundrect_rratio = number("roundrect_rratio")?;
+        if roundrect_rratio.is_some_and(|ratio| !(0.0..=0.5).contains(&ratio)) {
+            return Err(invalid(
+                "roundrect_rratio",
+                "must be between 0 and 0.5".to_string(),
+            ));
+        }
+        let chamfer_ratio = number("chamfer_ratio")?;
+        if chamfer_ratio.is_some_and(|ratio| ratio <= 0.0 || ratio > 0.5) {
+            return Err(invalid(
+                "chamfer_ratio",
+                "must be above 0 and at most 0.5; pass chamfer_corners=[] to remove the chamfer"
+                    .to_string(),
+            ));
+        }
+        let chamfer_corners = match args.get("chamfer_corners") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(value) => {
+                let requested: Option<Vec<&str>> = value
+                    .as_array()
+                    .and_then(|corners| corners.iter().map(|corner| corner.as_str()).collect());
+                match requested {
+                    Some(corners) if corners.iter().all(|c| PAD_CHAMFER_CORNERS.contains(c)) => {
+                        Some(
+                            PAD_CHAMFER_CORNERS
+                                .into_iter()
+                                .filter(|corner| corners.contains(corner))
+                                .collect::<Vec<_>>(),
+                        )
+                    }
+                    _ => {
+                        return Err(invalid(
+                            "chamfer_corners",
+                            format!("must be an array of: {}", PAD_CHAMFER_CORNERS.join(", ")),
+                        ))
+                    }
+                }
+            }
+        };
+        if chamfer_ratio.is_some() && chamfer_corners.as_ref().is_some_and(Vec::is_empty) {
+            return Err(invalid(
+                "chamfer_ratio",
+                "cannot be combined with an empty chamfer_corners".to_string(),
+            ));
+        }
+        let rotation = number("rotation")?;
+        Ok(Self {
+            args,
+            pad_number,
+            new_number,
+            match_all,
+            shape,
+            zone_connect,
+            rotation,
+            roundrect_rratio,
+            chamfer_ratio,
+            chamfer_corners,
+            path,
+        })
+    }
+
+    fn apply(&self, pad_block: &str) -> Result<String, CallToolResult> {
+        let invalid = |key: &str, reason: String| {
+            invalid_library_argument(&format!("{}{key}", self.path), reason)
+        };
+
+        let mut edited =
+            edit_footprint_pad_block(pad_block, self.args, self.new_number, self.shape)
+                .map_err(|reason| invalid("shape", reason))?;
+        if let Some(rotation) = self.rotation {
+            edited = set_pad_rotation(edited, rotation)
+                .ok_or_else(|| invalid("rotation", "pad has no valid (at …)".to_string()))?;
+        }
+
+        let corner_field = if self.chamfer_corners.is_some() {
+            Some("chamfer_corners")
+        } else if self.chamfer_ratio.is_some() {
+            Some("chamfer_ratio")
+        } else {
+            self.roundrect_rratio.map(|_| "roundrect_rratio")
+        };
+        if let Some(field) = corner_field {
+            let shape = pad_shape_range(&edited).map_or("", |(start, end)| &edited[start..end]);
+            if shape != "roundrect" {
+                return Err(invalid(
+                    field,
+                    format!(
+                        "pad '{}' is a {shape} pad; pass shape='roundrect' as well",
+                        self.pad_number
+                    ),
+                ));
+            }
+        }
+        if let Some(ratio) = self.roundrect_rratio {
+            edited = set_pad_corner_child(edited, "roundrect_rratio", Some(fmt_f64(ratio)));
+        }
+        if self.chamfer_corners.is_some() || self.chamfer_ratio.is_some() {
+            // From the pad as it was: a shape change drops its chamfer.
+            let (old_ratio, old_corners) = pad_chamfer(pad_block);
+            let corners = self.chamfer_corners.clone().unwrap_or(old_corners);
+            if corners.is_empty() && self.chamfer_ratio.is_some() {
+                return Err(invalid(
+                    "chamfer_ratio",
+                    format!(
+                        "pad '{}' has no chamfered corners; pass chamfer_corners as well",
+                        self.pad_number
+                    ),
+                ));
+            }
+            let ratio = self
+                .chamfer_ratio
+                .or(old_ratio.filter(|ratio| *ratio > 0.0))
+                .unwrap_or(DEFAULT_PAD_CHAMFER_RATIO);
+            let chamfered = !corners.is_empty();
+            edited =
+                set_pad_corner_child(edited, "chamfer_ratio", chamfered.then(|| fmt_f64(ratio)));
+            edited = set_pad_corner_child(edited, "chamfer", chamfered.then(|| corners.join(" ")));
+        }
+
+        if let Some(zone_connect) = self.zone_connect {
+            edited = set_pad_zone_connect(edited, zone_connect);
+        }
+        Ok(edited)
+    }
+}
+
 async fn handle_edit_footprint_pad(
     args: &serde_json::Value,
     _ctx: &ToolContext,
 ) -> anyhow::Result<CallToolResult> {
     let path = get_path(args, "footprint_path")?;
-    let pad_number = match require_str(args, "pad_number") {
-        Ok(v) => v,
-        Err(e) => return Ok(e),
-    };
-    let new_number = match args.get("new_number") {
+    let batch = match args.get("pads") {
         None | Some(serde_json::Value::Null) => None,
-        Some(value) => match value.as_str() {
-            Some(number) => Some(number),
-            None => {
+        Some(value) => match value.as_array() {
+            Some(pads) if !pads.is_empty() => Some(pads),
+            _ => {
                 return Ok(invalid_library_argument(
-                    "new_number",
-                    "must be a string when supplied",
+                    "pads",
+                    "must be a non-empty array when supplied",
                 ))
             }
         },
     };
-    let match_all = match args.get("match_all") {
-        None | Some(serde_json::Value::Null) => false,
-        Some(value) => match value.as_bool() {
-            Some(match_all) => match_all,
-            None => {
+    let parsed = match batch {
+        None => PadEdit::parse(args, String::new()).map(|edit| vec![edit]),
+        Some(pads) => {
+            let edit_properties = pad_edit_properties();
+            let beside = args.as_object().and_then(|args| {
+                args.iter()
+                    .find(|(key, value)| !value.is_null() && edit_properties.get(key).is_some())
+            });
+            if let Some((key, _)) = beside {
                 return Ok(invalid_library_argument(
-                    "match_all",
-                    "must be a boolean when supplied",
-                ))
+                    key,
+                    "cannot be combined with pads; put it in each item of pads",
+                ));
             }
-        },
+            pads.iter()
+                .enumerate()
+                .map(|(index, pad)| PadEdit::parse(pad, format!("pads[{index}].")))
+                .collect()
+        }
     };
-    let shape = match args.get("shape") {
-        None | Some(serde_json::Value::Null) => None,
-        Some(value) => match value.as_str() {
-            Some(shape) if matches!(shape, "circle" | "rect" | "oval" | "roundrect") => {
-                Some(shape)
-            }
-            Some(shape) => {
-                return Ok(invalid_library_argument(
-                    "shape",
-                    format!(
-                        "unsupported standard shape '{shape}'; expected circle, rect, oval, or roundrect"
-                    ),
-                ))
-            }
-            None => {
-                return Ok(invalid_library_argument(
-                    "shape",
-                    "must be a string when supplied",
-                ))
-            }
-        },
-    };
-    // Omission leaves the pad as it is; null is not a value the schema accepts, so it is refused here too.
-    let zone_connect = match args.get("zone_connect") {
-        None => None,
-        Some(value) => match value.as_str() {
-            Some(name) => match PadZoneConnect::parse(name) {
-                Some(zone_connect) => Some(zone_connect),
-                None => {
-                    return Ok(invalid_library_argument(
-                        "zone_connect",
-                        format!(
-                            "unsupported zone connection '{name}'; expected inherited, solid, thermal, or none"
-                        ),
-                    ))
-                }
-            },
-            None => {
-                return Ok(invalid_library_argument(
-                    "zone_connect",
-                    "must be a string when supplied",
-                ))
-            }
-        },
+    let pad_edits = match parsed {
+        Ok(pad_edits) => pad_edits,
+        Err(error) => return Ok(error),
     };
 
     let content = read_consistent(&path)?;
@@ -996,67 +1341,210 @@ async fn handle_edit_footprint_pad(
         }
     }
 
-    let mut edits = Vec::new();
-    let mut matched_count = 0usize;
-    let mut observed_zone_connects = Vec::new();
+    let mut pads = Vec::new();
     for (start, end) in find_direct_child_blocks(&content, "footprint") {
-        let block = &content[start..end];
-        let Ok(node) = parse_sexp(block) else {
+        let Ok(node) = parse_sexp(&content[start..end]) else {
             return Ok(invalid_library_argument(
                 "footprint_path",
                 "footprint contains a malformed direct child",
             ));
         };
-        if node.head() != Some("pad") || node.get(1).and_then(SexpNode::as_str) != Some(pad_number)
-        {
-            continue;
-        }
-
-        matched_count += 1;
-        let mut edited = match edit_footprint_pad_block(block, args, new_number, shape) {
-            Ok(edited) => edited,
-            Err(reason) => return Ok(invalid_library_argument("shape", reason)),
-        };
-        if let Some(zone_connect) = zone_connect {
-            edited = set_pad_zone_connect(edited, zone_connect);
-            observed_zone_connects.push(
-                PadZoneConnect::of_pad(&edited).map_or("unrecognized", PadZoneConnect::as_str),
-            );
-        }
-        edits.push(SexpEdit::replace(start, end, edited));
-        if !match_all {
-            break;
+        if node.head() == Some("pad") {
+            pads.push((start, end, node));
         }
     }
 
-    if matched_count == 0 {
-        return Ok(invalid_library_argument(
-            "pad_number",
-            format!("pad '{pad_number}' was not found"),
-        ));
+    let mut edits = Vec::new();
+    let mut claimed = std::collections::HashSet::new();
+    let mut observed_pads = Vec::new();
+    let mut observed_zone_connects = Vec::new();
+    for pad_edit in &pad_edits {
+        let matches = pads
+            .iter()
+            .filter(|(_, _, node)| {
+                node.get(1).and_then(SexpNode::as_str) == Some(pad_edit.pad_number)
+            })
+            .take(if pad_edit.match_all { usize::MAX } else { 1 });
+        let mut matched = false;
+        for &(start, end, _) in matches {
+            matched = true;
+            if !claimed.insert(start) {
+                return Ok(invalid_library_argument(
+                    &format!("{}pad_number", pad_edit.path),
+                    format!(
+                        "pad '{}' is already edited by an earlier item of pads",
+                        pad_edit.pad_number
+                    ),
+                ));
+            }
+            let edited = match pad_edit.apply(&content[start..end]) {
+                Ok(edited) => edited,
+                Err(error) => return Ok(error),
+            };
+            if pad_edit.zone_connect.is_some() {
+                observed_zone_connects.push(
+                    PadZoneConnect::of_pad(&edited).map_or("unrecognized", PadZoneConnect::as_str),
+                );
+            }
+            observed_pads.push(footprint_pad_json(&edited));
+            edits.push(SexpEdit::replace(start, end, edited));
+        }
+        if !matched {
+            return Ok(invalid_library_argument(
+                &format!("{}pad_number", pad_edit.path),
+                format!("pad '{}' was not found", pad_edit.pad_number),
+            ));
+        }
     }
 
+    let updated_count = edits.len();
     let new_content = apply_edits(content.clone(), edits);
     write_atomic_if_unchanged(&path, &content, &new_content)?;
 
     let mut response = json!({
         "success": true,
-        "pad": pad_number,
-        "shape": shape,
-        "matched_count": matched_count,
-        "updated_count": matched_count
+        "matched_count": updated_count,
+        "updated_count": updated_count,
+        // Read off the pads as written, not echoed from the request.
+        "pads": observed_pads
     });
-    // Read off the pads as written, not echoed from the request.
-    observed_zone_connects.dedup();
-    match observed_zone_connects.as_slice() {
-        [] => {}
-        [observed] => response["zone_connect"] = json!(observed),
-        disagreeing => response["zone_connect"] = json!(disagreeing),
+    if let (None, [pad_edit]) = (batch, pad_edits.as_slice()) {
+        response["pad"] = json!(pad_edit.pad_number);
+        response["shape"] = json!(pad_edit.shape);
+        observed_zone_connects.dedup();
+        match observed_zone_connects.as_slice() {
+            [] => {}
+            [observed] => response["zone_connect"] = json!(observed),
+            disagreeing => response["zone_connect"] = json!(disagreeing),
+        }
     }
 
     Ok(CallToolResult::text(
         serde_json::to_string(&response).unwrap(),
     ))
+}
+
+/// The editable properties a pad block carries.
+fn footprint_pad_json(pad_block: &str) -> serde_json::Value {
+    let Ok(pad) = parse_sexp(pad_block) else {
+        return serde_json::Value::Null;
+    };
+    let value = |tag: &str, index: usize| pad.find(tag).and_then(|node| node.get_f64(index));
+    let mut observed = json!({
+        "number": pad.get(1).and_then(SexpNode::as_str),
+        "shape": pad.get(3).and_then(SexpNode::as_str),
+        "x": value("at", 1),
+        "y": value("at", 2),
+        "rotation": value("at", 3).unwrap_or(0.0),
+        "width": value("size", 1),
+        "height": value("size", 2),
+        "zone_connect": PadZoneConnect::of_pad(pad_block)
+            .map_or("unrecognized", PadZoneConnect::as_str)
+    });
+    if let Some(ratio) = value("roundrect_rratio", 1) {
+        observed["roundrect_rratio"] = json!(ratio);
+    }
+    if let (Some(ratio), corners) = pad_chamfer(pad_block) {
+        observed["chamfer_ratio"] = json!(ratio);
+        observed["chamfer_corners"] = json!(corners);
+    }
+    observed
+}
+
+/// A pad's chamfer ratio and corners, as written in its block.
+fn pad_chamfer(pad_block: &str) -> (Option<f64>, Vec<&'static str>) {
+    let Ok(pad) = parse_sexp(pad_block) else {
+        return (None, Vec::new());
+    };
+    let corners = pad.find("chamfer").map_or_else(Vec::new, |chamfer| {
+        let written: Vec<_> = chamfer
+            .children()
+            .unwrap_or_default()
+            .iter()
+            .skip(1)
+            .filter_map(SexpNode::as_str)
+            .collect();
+        PAD_CHAMFER_CORNERS
+            .into_iter()
+            .filter(|corner| written.contains(corner))
+            .collect()
+    });
+    (pad.find_f64("chamfer_ratio"), corners)
+}
+
+/// Set the third value of a pad's `(at X Y [ANGLE])`. KiCad leaves out an
+/// angle of 0.
+fn set_pad_rotation(pad_block: String, rotation: f64) -> Option<String> {
+    let (start, end) = find_direct_child_blocks(&pad_block, "pad")
+        .into_iter()
+        .find(|&(start, end)| {
+            parse_sexp(&pad_block[start..end]).is_ok_and(|child| child.head() == Some("at"))
+        })?;
+    let at = parse_sexp(&pad_block[start..end]).ok()?;
+    let (x, y) = (at.get(1)?.as_str()?, at.get(2)?.as_str()?);
+    let angle = match fmt_f64(rotation.rem_euclid(360.0)).as_str() {
+        "0" | "360" => String::new(),
+        angle => format!(" {angle}"),
+    };
+    let replacement = format!("(at {x} {y}{angle})");
+    Some(apply_edits(
+        pad_block,
+        vec![SexpEdit::replace(start, end, replacement)],
+    ))
+}
+
+/// Pad children KiCad writes before the chamfer, last three in this order. A
+/// new `roundrect_rratio`, `chamfer_ratio` or `chamfer` goes after the last of
+/// those that precede it, which is where KiCad itself would write it.
+const PAD_CHILDREN_THROUGH_CHAMFER: &[&str] = &[
+    "at",
+    "size",
+    "rect_delta",
+    "drill",
+    "property",
+    "layers",
+    "remove_unused_layers",
+    "keep_end_layers",
+    "zone_layer_connections",
+    "roundrect_rratio",
+    "chamfer_ratio",
+    "chamfer",
+];
+
+/// Write `(tag value)` into a pad, or remove it when `value` is `None`.
+fn set_pad_corner_child(pad_block: String, tag: &str, value: Option<String>) -> String {
+    let children: Vec<(usize, usize, String)> = find_direct_child_blocks(&pad_block, "pad")
+        .into_iter()
+        .filter_map(|(start, end)| {
+            let child = parse_sexp(&pad_block[start..end]).ok()?;
+            Some((start, end, child.head()?.to_string()))
+        })
+        .collect();
+    let existing = children.iter().find(|(_, _, head)| head == tag);
+    let edit = match (value, existing) {
+        (Some(value), Some(&(start, end, _))) => {
+            SexpEdit::replace(start, end, format!("({tag} {value})"))
+        }
+        (Some(value), None) => {
+            let preceding = PAD_CHILDREN_THROUGH_CHAMFER
+                .iter()
+                .take_while(|head| **head != tag)
+                .collect::<Vec<_>>();
+            let Some(&(start, end, _)) = children
+                .iter()
+                .rfind(|(_, _, head)| preceding.contains(&&head.as_str()))
+            else {
+                return pad_block;
+            };
+            let separator = &pad_block[leading_whitespace_start(&pad_block, start)..start];
+            SexpEdit::insert(end, format!("{separator}({tag} {value})"))
+        }
+        (None, Some(&(start, end, _))) => {
+            SexpEdit::delete(leading_whitespace_start(&pad_block, start), end)
+        }
+        (None, None) => return pad_block,
+    };
+    apply_edits(pad_block, vec![edit])
 }
 
 /// A pad's `(zone_connect N)` override. The numbers are KiCad's
@@ -1215,7 +1703,7 @@ fn invalid_library_argument(field: &str, reason: impl Into<String>) -> CallToolR
     )
 }
 
-fn skip_pad_header_token(source: &str, mut index: usize) -> Option<(usize, usize)> {
+pub(super) fn skip_sexp_token(source: &str, mut index: usize) -> Option<(usize, usize)> {
     let bytes = source.as_bytes();
     while bytes.get(index).is_some_and(u8::is_ascii_whitespace) {
         index += 1;
@@ -1245,13 +1733,13 @@ fn skip_pad_header_token(source: &str, mut index: usize) -> Option<(usize, usize
 
 fn pad_shape_range(pad_block: &str) -> Option<(usize, usize)> {
     let open = pad_block.find('(')? + 1;
-    let (_, pad_end) = skip_pad_header_token(pad_block, open)?;
+    let (_, pad_end) = skip_sexp_token(pad_block, open)?;
     if &pad_block[open..pad_end] != "pad" {
         return None;
     }
-    let (_, number_end) = skip_pad_header_token(pad_block, pad_end)?;
-    let (_, type_end) = skip_pad_header_token(pad_block, number_end)?;
-    skip_pad_header_token(pad_block, type_end)
+    let (_, number_end) = skip_sexp_token(pad_block, pad_end)?;
+    let (_, type_end) = skip_sexp_token(pad_block, number_end)?;
+    skip_sexp_token(pad_block, type_end)
 }
 
 fn remove_pad_shape_children(pad_block: String, keep_roundrect_ratio: bool) -> String {
@@ -1266,7 +1754,10 @@ fn remove_pad_shape_children(pad_block: String, keep_roundrect_ratio: bool) -> S
             _ => false,
         };
         if remove {
-            edits.push(SexpEdit::delete(start, end));
+            edits.push(SexpEdit::delete(
+                leading_whitespace_start(&pad_block, start),
+                end,
+            ));
         }
     }
     apply_edits(pad_block, edits)
@@ -1303,15 +1794,7 @@ fn edit_footprint_pad_block(
         let is_roundrect = shape == "roundrect";
         new_pad = remove_pad_shape_children(new_pad, is_roundrect);
         if is_roundrect && !has_direct_pad_child(&new_pad, "roundrect_rratio") {
-            let insert_at = new_pad
-                .rfind(')')
-                .ok_or_else(|| "pad block has no closing parenthesis".to_string())?;
-            let ratio = if new_pad.contains('\n') {
-                "\n    (roundrect_rratio 0.25)"
-            } else {
-                " (roundrect_rratio 0.25)"
-            };
-            new_pad.insert_str(insert_at, ratio);
+            new_pad = set_pad_corner_child(new_pad, "roundrect_rratio", Some("0.25".to_string()));
         }
     }
 
@@ -1900,7 +2383,10 @@ async fn handle_register_footprint_library(
         Ok(v) => v,
         Err(e) => return Ok(e),
     };
-    let scope = args["scope"].as_str().unwrap_or("project");
+    let scope = match library_scope(args, "project", &["global", "project"]) {
+        Ok(scope) => scope,
+        Err(e) => return Ok(e),
+    };
     let replace_existing = match args.get("replace_existing") {
         None | Some(serde_json::Value::Null) => false,
         Some(value) => match value.as_bool() {
@@ -1956,7 +2442,10 @@ async fn handle_list_footprint_libraries(
     args: &serde_json::Value,
     _ctx: &ToolContext,
 ) -> anyhow::Result<CallToolResult> {
-    let scope = args["scope"].as_str().unwrap_or("all");
+    let scope = match library_scope(args, "all", &["global", "project", "all"]) {
+        Ok(scope) => scope,
+        Err(e) => return Ok(e),
+    };
     let mut all_libs = Vec::new();
 
     // A table that exists but cannot be read is reported rather than counted
@@ -1973,9 +2462,11 @@ async fn handle_list_footprint_libraries(
         all_libs.extend(libs);
     }
 
-    if (scope == "project" || scope == "all") && args["project"].is_string() {
-        let proj = PathBuf::from(args["project"].as_str().unwrap());
-        let table = proj.parent().unwrap_or(Path::new(".")).join("fp-lib-table");
+    if let (Some(project), "project" | "all") = (args["project"].as_str(), scope) {
+        let table = match project_table_dir(project) {
+            Ok(dir) => dir.join("fp-lib-table"),
+            Err(e) => return Ok(e),
+        };
         let mut libs = match read_lib_table_checked(&table) {
             Ok(libs) => libs,
             Err(msg) => return Ok(CallToolResult::error(msg)),
@@ -2139,6 +2630,24 @@ fn project_table_dir(project: &str) -> Result<PathBuf, CallToolResult> {
     )))
 }
 
+/// The `scope` argument, refusing a value outside `allowed`: read as another
+/// scope, a misspelling would select the wrong table.
+fn library_scope<'a>(
+    args: &'a serde_json::Value,
+    default: &'static str,
+    allowed: &[&str],
+) -> Result<&'a str, CallToolResult> {
+    match &args["scope"] {
+        serde_json::Value::Null => Ok(default),
+        scope => scope
+            .as_str()
+            .filter(|scope| allowed.contains(scope))
+            .ok_or_else(|| {
+                invalid_library_argument("scope", format!("must be one of: {}", allowed.join(", ")))
+            }),
+    }
+}
+
 fn lib_table_target(
     scope: &str,
     project: Option<&str>,
@@ -2173,7 +2682,10 @@ async fn handle_register_symbol_library(
         Ok(v) => v,
         Err(e) => return Ok(e),
     };
-    let scope = args["scope"].as_str().unwrap_or("project");
+    let scope = match library_scope(args, "project", &["global", "project"]) {
+        Ok(scope) => scope,
+        Err(e) => return Ok(e),
+    };
     let replace_existing = match args.get("replace_existing") {
         None | Some(serde_json::Value::Null) => false,
         Some(value) => match value.as_bool() {
@@ -2228,11 +2740,311 @@ async fn handle_register_symbol_library(
     ))
 }
 
+/// The two kinds of library table, for the `unregister_*` tools.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LibraryKind {
+    Symbol,
+    Footprint,
+}
+
+impl LibraryKind {
+    fn table_filename(self) -> &'static str {
+        match self {
+            Self::Symbol => "sym-lib-table",
+            Self::Footprint => "fp-lib-table",
+        }
+    }
+}
+
+async fn handle_unregister_symbol_library(
+    args: &serde_json::Value,
+    _ctx: &ToolContext,
+) -> anyhow::Result<CallToolResult> {
+    unregister_library(args, LibraryKind::Symbol, global_sym_lib_table())
+}
+
+async fn handle_unregister_footprint_library(
+    args: &serde_json::Value,
+    _ctx: &ToolContext,
+) -> anyhow::Result<CallToolResult> {
+    unregister_library(args, LibraryKind::Footprint, global_fp_lib_table())
+}
+
+fn unregister_library(
+    args: &serde_json::Value,
+    kind: LibraryKind,
+    global_table: PathBuf,
+) -> anyhow::Result<CallToolResult> {
+    let nickname = match require_str(args, "nickname") {
+        Ok(v) => v,
+        Err(e) => return Ok(e),
+    };
+    let is_global = match &args["scope"] {
+        serde_json::Value::Null => false,
+        scope => match scope.as_str() {
+            Some("project") => false,
+            Some("global") => true,
+            _ => {
+                return Ok(invalid_library_argument(
+                    "scope",
+                    "must be 'global' or 'project'",
+                ))
+            }
+        },
+    };
+    let project_dir = match &args["project"] {
+        serde_json::Value::Null => None,
+        project => match project.as_str().map(project_table_dir) {
+            Some(Ok(dir)) => Some(dir),
+            Some(Err(e)) => return Ok(e),
+            None => return Ok(invalid_library_argument("project", "must be a string")),
+        },
+    };
+    let table_path = match (is_global, &project_dir) {
+        (true, _) => global_table,
+        (false, Some(dir)) => dir.join(kind.table_filename()),
+        (false, None) => {
+            return Ok(invalid_library_argument(
+                "project",
+                "required for project scope: the path to the .kicad_pro file",
+            ))
+        }
+    };
+
+    if !table_path.is_file() {
+        return Ok(invalid_library_argument(
+            "nickname",
+            format!(
+                "library '{nickname}' is not registered: there is no table at {}",
+                table_path.display()
+            ),
+        ));
+    }
+    let content = read_consistent(&table_path)?;
+    let (start, end, entry) =
+        match find_lib_table_entry(&content, table_root_element(&table_path), nickname) {
+            Ok(Some(found)) => found,
+            Ok(None) => {
+                let is_nested = read_flat_lib_table(&table_path)
+                    .iter()
+                    .any(|lib| lib["nickname"].as_str() == Some(nickname));
+                let hint = if is_nested {
+                    "; it comes from another table that this one includes, which is not changed"
+                } else {
+                    ""
+                };
+                return Ok(invalid_library_argument(
+                    "nickname",
+                    format!(
+                        "library '{nickname}' is not an entry of {}{hint}",
+                        table_path.display()
+                    ),
+                ));
+            }
+            Err(error) => return Ok(invalid_library_argument(&error.field, error.reason)),
+        };
+
+    // Looked up before the write, so nothing can fail after it.
+    let uses = project_dir
+        .as_deref()
+        .map(|dir| find_library_uses(dir, kind, nickname))
+        .unwrap_or_default();
+
+    let new_content = apply_edits(content.clone(), vec![SexpEdit::delete(start, end)]);
+    write_atomic_if_unchanged(&table_path, &content, &new_content)?;
+
+    Ok(CallToolResult::json(&json!({
+        "success": true,
+        "state": "removed",
+        "nickname": nickname,
+        "scope": if is_global { "global" } else { "project" },
+        "table": table_path.display().to_string(),
+        "removed_entry": {
+            "type": entry.find_str("type"),
+            "uri": entry.find_str("uri"),
+            "options": entry.find_str("options"),
+            "description": entry.find_str("descr")
+        },
+        "in_use": uses.in_use(),
+        "used_by": uses.used_by,
+        "checked_files": uses.checked_files,
+        "unchecked_files": uses.unchecked_files
+    })))
+}
+
+/// The table entry named `nickname`, with the byte range to delete: its whole
+/// line when it has one to itself, so no blank line is left behind.
+fn find_lib_table_entry(
+    content: &str,
+    expected_root: &str,
+    nickname: &str,
+) -> Result<Option<(usize, usize, SexpNode)>, LibTableRegistrationError> {
+    let table_error = |reason: String| LibTableRegistrationError {
+        field: "table".to_string(),
+        reason,
+    };
+    let root = parse_sexp(content)
+        .map_err(|error| table_error(format!("invalid library table S-expression: {error}")))?;
+    if root.head() != Some(expected_root) {
+        return Err(table_error(format!("root must be {expected_root}")));
+    }
+
+    let mut found = None;
+    for (start, end) in find_direct_child_blocks(content, expected_root) {
+        let entry = parse_sexp(&content[start..end])
+            .map_err(|_| table_error("contains a malformed direct child".to_string()))?;
+        if entry.head() != Some("lib") || entry.find_str("name") != Some(nickname) {
+            continue;
+        }
+        if found.is_some() {
+            return Err(LibTableRegistrationError {
+                field: "nickname".to_string(),
+                reason: format!("library table contains duplicate nickname '{nickname}'"),
+            });
+        }
+        found = Some((start, end, entry));
+    }
+
+    Ok(found.map(|(start, end, entry)| {
+        let line_start = content[..start].rfind('\n').map_or(0, |i| i + 1);
+        let line_end = content[end..].find('\n').map(|i| end + i + 1);
+        match line_end {
+            Some(line_end)
+                if content[line_start..start].trim().is_empty()
+                    && content[end..line_end].trim().is_empty() =>
+            {
+                (line_start, line_end, entry)
+            }
+            _ => (start, end, entry),
+        }
+    }))
+}
+
+/// Where the saved files of a project refer to a library nickname.
+#[derive(Default)]
+struct LibraryUses {
+    used_by: Vec<serde_json::Value>,
+    checked_files: Vec<String>,
+    unchecked_files: Vec<serde_json::Value>,
+}
+
+impl LibraryUses {
+    /// `None` when no use was found but not everything could be checked.
+    fn in_use(&self) -> Option<bool> {
+        if !self.used_by.is_empty() {
+            Some(true)
+        } else if self.checked_files.is_empty() || !self.unchecked_files.is_empty() {
+            None
+        } else {
+            Some(false)
+        }
+    }
+}
+
+/// Look for `nickname` in the schematics and boards of the project in `dir`,
+/// following hierarchical sheets into other directories.
+///
+/// A symbol library is used by placed symbols. A footprint library is used by
+/// placed footprints and by the Footprint field of placed symbols.
+fn find_library_uses(dir: &Path, kind: LibraryKind, nickname: &str) -> LibraryUses {
+    let mut uses = LibraryUses::default();
+    let mut pending = Vec::new();
+    match std::fs::read_dir(dir) {
+        Ok(entries) => {
+            for path in entries.flatten().map(|entry| entry.path()) {
+                let extension = path.extension().and_then(|extension| extension.to_str());
+                let is_autosave = path
+                    .file_name()
+                    .is_some_and(|name| name.to_string_lossy().starts_with("_autosave-"));
+                let is_relevant = extension == Some("kicad_sch")
+                    || (extension == Some("kicad_pcb") && kind == LibraryKind::Footprint);
+                if is_relevant && !is_autosave {
+                    pending.push(path);
+                }
+            }
+        }
+        Err(error) => uses.unchecked_files.push(json!({
+            "file": dir.display().to_string(),
+            "reason": error.to_string()
+        })),
+    }
+    pending.sort();
+    pending.reverse();
+
+    let is_from_library = |lib_id: Option<&str>| {
+        lib_id
+            .and_then(|lib_id| lib_id.split_once(':'))
+            .is_some_and(|(library, _)| library == nickname)
+    };
+    let property = |node: &SexpNode, name: &str| {
+        node.find_all("property")
+            .into_iter()
+            .find(|property| property.get(1).and_then(SexpNode::as_str) == Some(name))
+            .and_then(|property| property.get(2)?.as_str().map(str::to_string))
+    };
+
+    let mut seen = std::collections::HashSet::new();
+    while let Some(path) = pending.pop() {
+        if !seen.insert(std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone())) {
+            continue;
+        }
+        let file = path.display().to_string();
+        let parsed = std::fs::read_to_string(&path)
+            .map_err(|error| error.to_string())
+            .and_then(|content| parse_sexp(&content).map_err(|error| error.to_string()));
+        let root = match parsed {
+            Ok(root) if matches!(root.head(), Some("kicad_sch" | "kicad_pcb")) => root,
+            Ok(_) => {
+                uses.unchecked_files
+                    .push(json!({ "file": file, "reason": "not a KiCad schematic or board" }));
+                continue;
+            }
+            Err(reason) => {
+                uses.unchecked_files
+                    .push(json!({ "file": file, "reason": reason }));
+                continue;
+            }
+        };
+
+        let count = if root.head() == Some("kicad_pcb") {
+            root.find_all("footprint")
+                .into_iter()
+                .filter(|node| is_from_library(node.get(1).and_then(SexpNode::as_str)))
+                .count()
+        } else {
+            for sheet in root.find_all("sheet") {
+                // KiCad 6 wrote the name with a space.
+                let child = property(sheet, "Sheetfile").or_else(|| property(sheet, "Sheet file"));
+                if let Some(child) = child {
+                    pending.push(path.with_file_name(child));
+                }
+            }
+            root.find_all("symbol")
+                .into_iter()
+                .filter(|symbol| match kind {
+                    LibraryKind::Symbol => is_from_library(symbol.find_str("lib_id")),
+                    LibraryKind::Footprint => {
+                        is_from_library(property(symbol, "Footprint").as_deref())
+                    }
+                })
+                .count()
+        };
+        if count > 0 {
+            uses.used_by.push(json!({ "file": file, "count": count }));
+        }
+        uses.checked_files.push(file);
+    }
+    uses
+}
+
 async fn handle_list_symbol_libraries(
     args: &serde_json::Value,
     _ctx: &ToolContext,
 ) -> anyhow::Result<CallToolResult> {
-    let scope = args["scope"].as_str().unwrap_or("all");
+    let scope = match library_scope(args, "all", &["global", "project", "all"]) {
+        Ok(scope) => scope,
+        Err(e) => return Ok(e),
+    };
     let mut all_libs = Vec::new();
 
     // Same as the footprint listing: an unreadable table is an error, not a
@@ -2248,12 +3060,11 @@ async fn handle_list_symbol_libraries(
         all_libs.extend(libs);
     }
 
-    if (scope == "project" || scope == "all") && args["project"].is_string() {
-        let proj = PathBuf::from(args["project"].as_str().unwrap());
-        let table = proj
-            .parent()
-            .unwrap_or(Path::new("."))
-            .join("sym-lib-table");
+    if let (Some(project), "project" | "all") = (args["project"].as_str(), scope) {
+        let table = match project_table_dir(project) {
+            Ok(dir) => dir.join("sym-lib-table"),
+            Err(e) => return Ok(e),
+        };
         let mut libs = match read_lib_table_checked(&table) {
             Ok(libs) => libs,
             Err(msg) => return Ok(CallToolResult::error(msg)),
@@ -2754,6 +3565,20 @@ const ALLOWED_PIN_ELECTRICAL_TYPES: [&str; 12] = [
     "no_connect",
 ];
 
+/// KiCad's pin graphic styles — the second token of a `(pin TYPE STYLE …)`
+/// S-expression.
+const PIN_GRAPHIC_STYLES: [&str; 9] = [
+    "line",
+    "inverted",
+    "clock",
+    "inverted_clock",
+    "input_low",
+    "clock_low",
+    "output_low",
+    "edge_clock_high",
+    "non_logic",
+];
+
 /// Error when any pin's electrical type is not one of KiCAD's 12 valid values
 /// (#55) — eeschema refuses to load a library with a bad type, so nothing must
 /// be written in that case. Shared by the rectangle and glyph paths.
@@ -3077,17 +3902,17 @@ fn emit_pin(
     name_font: f64,
 ) -> String {
     format!(
-        "\n    (pin {} {} (at {} {} {})\n      (length {})\n      (name \"{}\" (effects (font (size {} {}))))\n      (number \"{}\" (effects (font (size {} {}))))\n    )",
+        "\n    (pin {} {} (at {} {} {})\n      (length {})\n      (name {} (effects (font (size {} {}))))\n      (number {} (effects (font (size {} {}))))\n    )",
         pin_type,
         style,
         fmt_f64(x),
         fmt_f64(y),
         fmt_f64(angle),
         fmt_f64(length),
-        name,
+        quote_string(name),
         name_font,
         name_font,
-        number,
+        quote_string(number),
         PIN_TEXT,
         PIN_TEXT
     )
@@ -4186,6 +5011,25 @@ impl BuiltUnit {
     }
 }
 
+/// `name` as KiCad stores a symbol name. KiCad reserves these characters in
+/// library identifiers and cannot load a library that uses them in a symbol
+/// name, even escaped; its symbol editor writes the tokens instead and shows
+/// the characters again.
+fn stored_symbol_name(name: &str) -> String {
+    let mut stored = String::with_capacity(name.len());
+    for character in name.chars() {
+        match character {
+            '"' => stored.push_str("{dblquote}"),
+            '\\' => stored.push_str("{backslash}"),
+            ':' => stored.push_str("{colon}"),
+            '<' => stored.push_str("{lt}"),
+            '>' => stored.push_str("{gt}"),
+            other => stored.push(other),
+        }
+    }
+    stored
+}
+
 async fn handle_create_symbol(
     args: &serde_json::Value,
     _ctx: &ToolContext,
@@ -4203,6 +5047,14 @@ async fn handle_create_symbol(
         Err(e) => return Ok(e),
     };
     let value_str = args["value"].as_str().unwrap_or(name);
+    if name.contains(char::is_control) {
+        return Ok(invalid_library_argument(
+            "name",
+            "must not contain control characters; KiCad cannot load such a symbol",
+        ));
+    }
+    let name = stored_symbol_name(name);
+    let name = name.as_str();
     // `~` is KiCAD's legacy "no datasheet" placeholder. Its library loader
     // normalises it to the empty string and its schematic lib_symbols loader
     // does not, so a symbol carrying `~` never matches its own library copy in
@@ -4213,6 +5065,10 @@ async fn handle_create_symbol(
     };
     let show_names = args["show_pin_names"].as_bool().unwrap_or(true);
     let show_numbers = args["show_pin_numbers"].as_bool().unwrap_or(true);
+    let fields = match super::symbol_fields::parse_symbol_fields(args) {
+        Ok(fields) => fields,
+        Err(error) => return Ok(error),
+    };
 
     let SymbolItems {
         pins,
@@ -4471,29 +5327,39 @@ async fn handle_create_symbol(
     };
     let visible_property = |name: &str, value: &str, y: f64| {
         format!(
-            "\n    (property \"{name}\" \"{value}\" (at 0 {y:.4} 0) \
+            "\n    (property {} {} (at 0 {y:.4} 0) \
              (show_name no) (do_not_autoplace no) \
-             (effects (font (size 1.27 1.27))))"
+             (effects (font (size 1.27 1.27))))",
+            quote_string(name),
+            quote_string(value)
         )
     };
     let hidden_property = |name: &str, value: &str| {
         format!(
-            "\n    (property \"{name}\" \"{value}\" (at 0 0 0) \
+            "\n    (property {} {} (at 0 0 0) \
              (show_name no) (do_not_autoplace no) (hide yes) \
-             (effects (font (size 1.27 1.27))))"
+             (effects (font (size 1.27 1.27))))",
+            quote_string(name),
+            quote_string(value)
         )
     };
+    let custom_properties: String = fields
+        .created_after_description()
+        .into_iter()
+        .map(|(name, value)| hidden_property(name, value))
+        .collect();
 
     let symbol_sexp = format!(
-        "\n  (symbol \"{}\"{}{}\n    (exclude_from_sim no)\n    (in_bom yes)\n    (on_board yes)\n    (in_pos_files yes)\n    (duplicate_pin_numbers_are_jumpers no){}{}{}{}{}{}\n    (embedded_fonts no)\n  )",
+        "\n  (symbol \"{}\"{}{}\n    (exclude_from_sim no)\n    (in_bom yes)\n    (on_board yes)\n    (in_pos_files yes)\n    (duplicate_pin_numbers_are_jumpers no){}{}{}{}{}{}{}\n    (embedded_fonts no)\n  )",
         name,
         numbers,
         names,
         visible_property("Reference", ref_prefix, ref_y),
         visible_property("Value", value_str, value_y),
-        hidden_property("Footprint", ""),
+        hidden_property("Footprint", fields.footprint.as_deref().unwrap_or("")),
         hidden_property("Datasheet", datasheet),
-        hidden_property("Description", ""),
+        hidden_property("Description", fields.description.as_deref().unwrap_or("")),
+        custom_properties,
         units_sexp
     );
 
@@ -4542,6 +5408,42 @@ async fn handle_create_symbol(
     ))
 }
 
+/// The symbols that directly `(extends …)` `base`, in the library file `content`
+/// and, when it is part of a `.kicad_symdir` library, in the files beside it.
+fn symbols_extending(lib_path: &Path, content: &str, base: &str) -> anyhow::Result<Vec<String>> {
+    fn collect(content: &str, base: &str, derived: &mut Vec<String>) -> anyhow::Result<()> {
+        let root = parse_sexp(content)?;
+        for symbol in root.find_all("symbol") {
+            if symbol.find_str("extends") == Some(base) {
+                derived.extend(symbol.get(1).and_then(SexpNode::as_str).map(str::to_string));
+            }
+        }
+        Ok(())
+    }
+
+    let mut derived = Vec::new();
+    collect(content, base, &mut derived)
+        .with_context(|| format!("cannot parse {}", lib_path.display()))?;
+    let symdir = lib_path
+        .parent()
+        .filter(|dir| dir.extension().is_some_and(|ext| ext == "kicad_symdir"));
+    if let Some(symdir) = symdir {
+        for entry in std::fs::read_dir(symdir)? {
+            let path = entry?.path();
+            if path.extension().is_some_and(|ext| ext == "kicad_sym")
+                && path.file_name() != lib_path.file_name()
+            {
+                read_consistent(&path)
+                    .map_err(anyhow::Error::from)
+                    .and_then(|sibling| collect(&sibling, base, &mut derived))
+                    .with_context(|| format!("cannot check {}", path.display()))?;
+            }
+        }
+    }
+    derived.sort();
+    Ok(derived)
+}
+
 async fn handle_delete_symbol(
     args: &serde_json::Value,
     _ctx: &ToolContext,
@@ -4552,42 +5454,40 @@ async fn handle_delete_symbol(
         Err(e) => return Ok(e),
     };
 
-    let content = tokio::fs::read_to_string(&lib_path).await?;
+    let content = read_consistent(&lib_path)?;
 
-    // Find `  (symbol "NAME"` block
-    let pat = format!(r#"  (symbol "{}""#, symbol_name);
-    let start = content
-        .find(&pat)
+    // Structural, not a fixed-indent search: KiCad saves libraries
+    // tab-indented, and a nested unit `(symbol "NAME_1_1"` is never a match.
+    let (start, end) = find_direct_child_blocks(&content, "kicad_symbol_lib")
+        .into_iter()
+        .find(|&(s, e)| super::lib_symbol_name(&content[s..e]) == Some(symbol_name))
         .ok_or_else(|| anyhow::anyhow!("Symbol '{}' not found in library", symbol_name))?;
 
-    // Walk back to find preceding newline
-    let block_start = content[..start].rfind('\n').map(|i| i + 1).unwrap_or(start);
-
-    // Walk forward to find end of block (depth count)
-    let mut depth = 0i32;
-    let mut end = start;
-    for (i, ch) in content[start..].char_indices() {
-        match ch {
-            '(' => depth += 1,
-            ')' => {
-                depth -= 1;
-                if depth == 0 {
-                    end = start + i + 1;
-                    break;
-                }
-            }
-            _ => {}
-        }
+    let derived = symbols_extending(&lib_path, &content, symbol_name)?;
+    if !derived.is_empty() {
+        return Ok(invalid_library_argument(
+            "symbol_name",
+            format!(
+                "symbol '{symbol_name}' is extended by {}, which would lose their pins and \
+                 graphics; nothing was deleted. Delete those symbols first.",
+                derived.join(", ")
+            ),
+        ));
     }
-    // Skip trailing newline
-    let end = if content[end..].starts_with('\n') {
-        end + 1
+
+    let line_start = content[..start].rfind('\n').map_or(0, |i| i + 1);
+    let block_start = if content[line_start..start].trim().is_empty() {
+        line_start
     } else {
-        end
+        start
+    };
+    let end = match content[end..].find('\n') {
+        Some(n) if content[end..end + n].trim().is_empty() => end + n + 1,
+        _ => end,
     };
 
     let new_content = format!("{}{}", &content[..block_start], &content[end..]);
-    write_atomic(&lib_path, &new_content)?;
+    write_atomic_if_unchanged(&lib_path, &content, &new_content)?;
 
     Ok(CallToolResult::text(
         serde_json::to_string(&json!({
@@ -4596,6 +5496,445 @@ async fn handle_delete_symbol(
         }))
         .unwrap(),
     ))
+}
+
+/// The changes `edit_symbol_pin` was asked to make to one pin.
+#[derive(Default)]
+struct SymbolPinEdit<'a> {
+    number: Option<&'a str>,
+    name: Option<&'a str>,
+    electrical_type: Option<&'a str>,
+    style: Option<&'a str>,
+    x: Option<f64>,
+    y: Option<f64>,
+    angle: Option<f64>,
+    length: Option<f64>,
+}
+
+impl<'a> SymbolPinEdit<'a> {
+    fn from_args(args: &'a serde_json::Value) -> Result<Self, CallToolResult> {
+        let text = |key: &str| match args.get(key) {
+            None | Some(serde_json::Value::Null) => Ok(None),
+            Some(value) => value
+                .as_str()
+                .map(Some)
+                .ok_or_else(|| invalid_library_argument(key, "must be a string when supplied")),
+        };
+        let number = |key: &str| match args.get(key) {
+            None | Some(serde_json::Value::Null) => Ok(None),
+            Some(value) => value
+                .as_f64()
+                .map(Some)
+                .ok_or_else(|| invalid_library_argument(key, "must be a number when supplied")),
+        };
+        let one_of = |key: &str, allowed: &[&str]| match text(key)? {
+            Some(value) if !allowed.contains(&value) => Err(invalid_library_argument(
+                key,
+                format!("'{value}' is not one of: {}", allowed.join(", ")),
+            )),
+            value => Ok(value),
+        };
+
+        let edit = Self {
+            number: text("new_number")?,
+            name: text("name")?,
+            electrical_type: one_of("type", &ALLOWED_PIN_ELECTRICAL_TYPES)?,
+            style: one_of("style", &PIN_GRAPHIC_STYLES)?,
+            x: number("x")?,
+            y: number("y")?,
+            angle: number("angle")?,
+            length: number("length")?,
+        };
+
+        // KiCad replaces spaces in pin names and numbers with underscores when
+        // it loads them, so the pin would not be called what was asked for.
+        let has_unstorable = |value: &str| value.contains(|c: char| c.is_whitespace());
+        if edit
+            .number
+            .is_some_and(|n| n.is_empty() || has_unstorable(n))
+        {
+            return Err(invalid_library_argument(
+                "new_number",
+                "must be non-empty and contain no whitespace",
+            ));
+        }
+        if edit.name.is_some_and(has_unstorable) {
+            return Err(invalid_library_argument(
+                "name",
+                "must contain no whitespace; KiCad stores spaces in pin names as underscores",
+            ));
+        }
+        if edit
+            .angle
+            .is_some_and(|a| ![0.0, 90.0, 180.0, 270.0].contains(&a))
+        {
+            return Err(invalid_library_argument(
+                "angle",
+                "must be 0, 90, 180, or 270",
+            ));
+        }
+        if edit.length.is_some_and(|length| length < 0.0) {
+            return Err(invalid_library_argument("length", "must not be negative"));
+        }
+        if edit.is_empty() {
+            return Err(invalid_library_argument(
+                "new_number",
+                "nothing to change: supply at least one of new_number, name, type, style, x, y, \
+                 angle, or length",
+            ));
+        }
+        Ok(edit)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.number.is_none()
+            && self.name.is_none()
+            && self.electrical_type.is_none()
+            && self.style.is_none()
+            && self.x.is_none()
+            && self.y.is_none()
+            && self.angle.is_none()
+            && self.length.is_none()
+    }
+
+    /// Rewrite only the requested values inside `pin_block`, leaving its
+    /// layout, text effects, alternates and visibility alone.
+    fn apply(&self, pin_block: &str) -> Result<String, String> {
+        let children = find_direct_child_blocks(pin_block, "pin");
+        let mut edits = Vec::new();
+        let mut replace = |tag: Option<&str>, index: usize, value: String| {
+            let (offset, block) = match tag {
+                None => (0, pin_block),
+                Some(tag) => children
+                    .iter()
+                    .map(|&(start, end)| (start, &pin_block[start..end]))
+                    .find(|(_, block)| parse_sexp(block).is_ok_and(|n| n.head() == Some(tag)))
+                    .ok_or_else(|| format!("pin has no ({tag} …)"))?,
+            };
+            let (start, end) = sexp_token_range(block, index)
+                .ok_or_else(|| format!("pin's ({} …) is incomplete", tag.unwrap_or("pin")))?;
+            edits.push(SexpEdit::replace(offset + start, offset + end, value));
+            Ok::<(), String>(())
+        };
+
+        if let Some(electrical_type) = self.electrical_type {
+            replace(None, 1, electrical_type.to_string())?;
+        }
+        if let Some(style) = self.style {
+            replace(None, 2, style.to_string())?;
+        }
+        for (index, value) in [(1, self.x), (2, self.y), (3, self.angle)] {
+            if let Some(value) = value {
+                replace(Some("at"), index, fmt_f64(value))?;
+            }
+        }
+        if let Some(length) = self.length {
+            replace(Some("length"), 1, fmt_f64(length))?;
+        }
+        for (tag, value) in [("name", self.name), ("number", self.number)] {
+            if let Some(value) = value {
+                replace(
+                    Some(tag),
+                    1,
+                    format!("\"{}\"", escape_library_string(value)),
+                )?;
+            }
+        }
+        Ok(apply_edits(pin_block.to_string(), edits))
+    }
+}
+
+/// Byte range of the `index`-th token of `(head token token …)`, counting the
+/// head as 0. Only the plain tokens before the first nested list are reachable.
+fn sexp_token_range(block: &str, index: usize) -> Option<(usize, usize)> {
+    let mut end = block.find('(')? + 1;
+    let mut range = None;
+    for _ in 0..=index {
+        let token = skip_sexp_token(block, end)?;
+        if block[token.0..].starts_with('(') {
+            return None;
+        }
+        end = token.1;
+        range = Some(token);
+    }
+    range
+}
+
+/// One pin drawn by a library symbol: its byte range in the library file, and
+/// the unit and body style of the sub-symbol that owns it.
+struct SymbolPin {
+    start: usize,
+    end: usize,
+    unit: u32,
+    body_style: u32,
+    node: SexpNode,
+}
+
+impl SymbolPin {
+    fn number(&self) -> &str {
+        self.node.find_str("number").unwrap_or_default()
+    }
+
+    fn describe(&self) -> String {
+        let at = |index| self.node.find("at").and_then(|at| at.get_f64(index));
+        format!(
+            "unit {}, body_style {}, name '{}', at ({}, {})",
+            self.unit,
+            self.body_style,
+            self.node.find_str("name").unwrap_or_default(),
+            fmt_f64(at(1).unwrap_or_default()),
+            fmt_f64(at(2).unwrap_or_default()),
+        )
+    }
+
+    /// Whether both pins can appear in the same drawing of the symbol; unit or
+    /// body style 0 is common to all.
+    fn is_drawn_with(&self, other: &Self) -> bool {
+        let overlaps = |a: u32, b: u32| a == b || a == 0 || b == 0;
+        overlaps(self.unit, other.unit) && overlaps(self.body_style, other.body_style)
+    }
+}
+
+/// Every pin of the library symbol at `content[start..end]`.
+///
+/// KiCad names each sub-symbol `NAME_<unit>_<body style>`. A pin placed
+/// directly in the symbol belongs to unit 1, body style 1, as KiCad reads it.
+fn library_symbol_pins(content: &str, start: usize, end: usize) -> Result<Vec<SymbolPin>, String> {
+    let children = |start: usize, end: usize, tag: &str| {
+        find_direct_child_blocks(&content[start..end], tag)
+            .into_iter()
+            .map(|(s, e)| {
+                let (s, e) = (start + s, start + e);
+                parse_sexp(&content[s..e])
+                    .map(|node| (s, e, node))
+                    .map_err(|error| format!("symbol is malformed: {error}"))
+            })
+            .collect::<Result<Vec<_>, _>>()
+    };
+
+    let mut pins = Vec::new();
+    for (start, end, node) in children(start, end, "symbol")? {
+        match node.head() {
+            Some("pin") => pins.push(SymbolPin {
+                start,
+                end,
+                unit: 1,
+                body_style: 1,
+                node,
+            }),
+            Some("symbol") => {
+                let name = node.get(1).and_then(SexpNode::as_str).unwrap_or_default();
+                let mut suffix = name.rsplitn(3, '_');
+                let body_style = suffix.next().and_then(|s| s.parse().ok());
+                let unit = suffix.next().and_then(|s| s.parse().ok());
+                let (Some(unit), Some(body_style)) = (unit, body_style) else {
+                    return Err(format!(
+                        "sub-symbol '{name}' does not end in _<unit>_<body style>"
+                    ));
+                };
+                for (start, end, node) in children(start, end, "symbol")? {
+                    if node.head() == Some("pin") {
+                        pins.push(SymbolPin {
+                            start,
+                            end,
+                            unit,
+                            body_style,
+                            node,
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(pins)
+}
+
+fn symbol_pin_json(pin: &SexpNode) -> serde_json::Value {
+    let at = |index| pin.find("at").and_then(|at| at.get_f64(index));
+    json!({
+        "number": pin.find_str("number"),
+        "name": pin.find_str("name"),
+        "type": pin.get(1).and_then(SexpNode::as_str),
+        "style": pin.get(2).and_then(SexpNode::as_str),
+        "x": at(1),
+        "y": at(2),
+        "angle": at(3),
+        "length": pin.find_f64("length")
+    })
+}
+
+pub(crate) async fn handle_edit_symbol_pin(
+    args: &serde_json::Value,
+    _ctx: &ToolContext,
+) -> anyhow::Result<CallToolResult> {
+    let lib_path = get_path(args, "library_path")?;
+    let symbol_name = match require_str(args, "symbol_name") {
+        Ok(v) => v,
+        Err(e) => return Ok(e),
+    };
+    let pin_number = match require_str(args, "pin_number") {
+        Ok(v) => v,
+        Err(e) => return Ok(e),
+    };
+    let unit = match opt_u32(args, "unit") {
+        Ok(v) => v,
+        Err(e) => return Ok(e),
+    };
+    let body_style = match opt_u32(args, "body_style") {
+        Ok(v) => v,
+        Err(e) => return Ok(e),
+    };
+    let edit = match SymbolPinEdit::from_args(args) {
+        Ok(edit) => edit,
+        Err(e) => return Ok(e),
+    };
+
+    if !lib_path.is_file() {
+        return Ok(CallToolResult::error_kind(
+            ToolErrorKind::FileNotFound {
+                path: lib_path.display().to_string(),
+            },
+            format!("Symbol library file not found: {}", lib_path.display()),
+        ));
+    }
+    let content = read_consistent(&lib_path)?;
+    let root = match parse_sexp(&content) {
+        Ok(root) if root.head() == Some("kicad_symbol_lib") => root,
+        Ok(_) => {
+            return Ok(invalid_library_argument(
+                "library_path",
+                "file is not a KiCad symbol library (root must be kicad_symbol_lib)",
+            ))
+        }
+        Err(error) => {
+            return Ok(invalid_library_argument(
+                "library_path",
+                format!("symbol library is malformed: {error}"),
+            ))
+        }
+    };
+
+    // The text blocks and the parsed root list the same children in the same
+    // order, so the parsed names select the block to edit.
+    let blocks = find_direct_child_blocks(&content, "kicad_symbol_lib");
+    let nodes = root.children().unwrap_or_default().iter();
+    let mut symbols = nodes
+        .filter(|node| node.children().is_some())
+        .zip(blocks)
+        .filter(|(node, _)| {
+            node.head() == Some("symbol")
+                && node.get(1).and_then(SexpNode::as_str) == Some(symbol_name)
+        });
+    let Some((symbol, (start, end))) = symbols.next() else {
+        return Ok(invalid_library_argument(
+            "symbol_name",
+            format!(
+                "symbol '{symbol_name}' was not found in {}",
+                lib_path.display()
+            ),
+        ));
+    };
+    if symbols.next().is_some() {
+        return Ok(invalid_library_argument(
+            "symbol_name",
+            format!("library defines symbol '{symbol_name}' more than once"),
+        ));
+    }
+
+    let pins = match library_symbol_pins(&content, start, end) {
+        Ok(pins) => pins,
+        Err(reason) => return Ok(invalid_library_argument("symbol_name", reason)),
+    };
+    let numbered: Vec<&SymbolPin> = pins.iter().filter(|p| p.number() == pin_number).collect();
+    let matches: Vec<&SymbolPin> = numbered
+        .iter()
+        .copied()
+        .filter(|pin| unit.is_none_or(|unit| pin.unit == unit))
+        .filter(|pin| body_style.is_none_or(|style| pin.body_style == style))
+        .collect();
+    let pin = match matches.as_slice() {
+        [pin] => *pin,
+        [] => {
+            let reason = if !numbered.is_empty() {
+                let found: Vec<String> = numbered.iter().map(|pin| pin.describe()).collect();
+                format!(
+                    "symbol '{symbol_name}' has no pin '{pin_number}' in the requested unit and \
+                     body style; it is at: {}",
+                    found.join("; ")
+                )
+            } else if let Some(base) = symbol.find_str("extends") {
+                format!(
+                    "symbol '{symbol_name}' has no pins of its own; it inherits them from \
+                     '{base}', so edit the pin there"
+                )
+            } else {
+                format!("symbol '{symbol_name}' has no pin '{pin_number}'")
+            };
+            return Ok(invalid_library_argument("pin_number", reason));
+        }
+        several => {
+            let candidates: Vec<String> = several.iter().map(|pin| pin.describe()).collect();
+            let message = format!(
+                "Pin '{pin_number}' of symbol '{symbol_name}' matches {} pins: {}. Nothing was \
+                 changed; pass unit and/or body_style to choose one.",
+                candidates.len(),
+                candidates.join("; ")
+            );
+            return Ok(CallToolResult::error_kind(
+                ToolErrorKind::AmbiguousTarget {
+                    target: format!("pin {pin_number} of symbol {symbol_name}"),
+                    candidates,
+                },
+                message,
+            ));
+        }
+    };
+
+    // Two pins with one number in the same drawing are an error in KiCad's
+    // symbol checker, and neither could be edited here again.
+    if let Some(number) = edit.number.filter(|number| *number != pin_number) {
+        let allows_duplicates = symbol.find_str("duplicate_pin_numbers_are_jumpers") == Some("yes");
+        let taken = pins
+            .iter()
+            .find(|other| other.number() == number && other.is_drawn_with(pin));
+        if let (Some(taken), false) = (taken, allows_duplicates) {
+            return Ok(invalid_library_argument(
+                "new_number",
+                format!(
+                    "pin '{number}' already exists in symbol '{symbol_name}': {}",
+                    taken.describe()
+                ),
+            ));
+        }
+    }
+
+    let edited = match edit.apply(&content[pin.start..pin.end]) {
+        Ok(edited) => edited,
+        Err(reason) => return Ok(invalid_library_argument("pin_number", reason)),
+    };
+    let edited_node = parse_sexp(&edited)
+        .map_err(|error| anyhow::anyhow!("edited pin does not parse; nothing written: {error}"))?;
+    let new_content = apply_edits(
+        content.clone(),
+        vec![SexpEdit::replace(pin.start, pin.end, edited)],
+    );
+    let changed = new_content != content;
+    if changed {
+        write_atomic_if_unchanged(&lib_path, &content, &new_content)?;
+    }
+
+    Ok(CallToolResult::json(&json!({
+        "success": true,
+        "changed": changed,
+        "library_path": lib_path.display().to_string(),
+        "symbol_name": symbol_name,
+        "unit": pin.unit,
+        "body_style": pin.body_style,
+        "previous": symbol_pin_json(&pin.node),
+        // Read off the pin as written, not echoed from the request.
+        "pin": symbol_pin_json(&edited_node)
+    })))
 }
 
 /// Extract the names of every top-level symbol defined in a `.kicad_sym`
@@ -4854,10 +6193,10 @@ async fn handle_get_footprint_info(
 
     // Resolve "Library:Footprint" against the project's fp-lib-table as well
     // as the global one, when the caller says which project they mean.
-    let project_dir = args["project"]
-        .as_str()
-        .map(PathBuf::from)
-        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let project_dir = match args["project"].as_str().map(project_table_dir).transpose() {
+        Ok(dir) => dir,
+        Err(e) => return Ok(e),
+    };
     let path = match resolve_footprint_path(fp_path_str, project_dir.as_deref()) {
         Ok(p) => p,
         Err(msg) => return Ok(CallToolResult::error(msg)),
@@ -5108,10 +6447,7 @@ async fn handle_get_symbol_info(
     // Properties are direct children of the top-level symbol.
     let mut properties = serde_json::Map::new();
     for prop in sym_node.find_all("property") {
-        if let (Some(key), Some(val)) = (
-            prop.get(1).and_then(|n| n.as_str()),
-            prop.get(2).and_then(|n| n.as_str()),
-        ) {
+        if let Some((key, val)) = prop.property_entry() {
             properties.insert(key.to_string(), json!(val));
         }
     }
@@ -5760,10 +7096,10 @@ mod tests {
 
     #[test]
     fn register_footprint_library_schema_exposes_opt_in_replacement() {
-        let registration = tools()
+        let registration = table_tools()
             .into_iter()
             .find(|tool| tool.name == "register_footprint_library")
-            .expect("library must expose register_footprint_library");
+            .expect("library_tables must expose register_footprint_library");
         let replace = &registration.input_schema["properties"]["replace_existing"];
 
         assert_eq!(replace["type"], "boolean");
@@ -6089,6 +7425,331 @@ mod tests {
         assert_eq!(std::fs::read_to_string(table).unwrap(), newer);
     }
 
+    #[tokio::test]
+    async fn a_project_folder_and_its_kicad_pro_select_the_same_tables() {
+        let parent = tempfile::tempdir().unwrap();
+        let project = parent.path().join("board");
+        let pretty = project.join("MyParts.pretty");
+        std::fs::create_dir_all(&pretty).unwrap();
+        let pro = project.join("board.kicad_pro");
+        std::fs::write(&pro, "{}").unwrap();
+        std::fs::write(
+            pretty.join("PAD.kicad_mod"),
+            "(footprint \"PAD\"\n\t(layer \"F.Cu\")\n)\n",
+        )
+        .unwrap();
+        for (file, root) in [
+            ("sym-lib-table", "sym_lib_table"),
+            ("fp-lib-table", "fp_lib_table"),
+        ] {
+            // The decoy is what a folder used to select.
+            for (dir, nickname) in [(project.as_path(), "MyParts"), (parent.path(), "Decoy")] {
+                let table =
+                    kicad_style_table(root, &[(nickname, "KiCad", "${KIPRJMOD}/MyParts.pretty")]);
+                std::fs::write(dir.join(file), table).unwrap();
+            }
+        }
+
+        for selected in [&project, &pro] {
+            let args = json!({"project": selected, "scope": "project"});
+            for result in [
+                handle_list_symbol_libraries(&args, &test_ctx())
+                    .await
+                    .unwrap(),
+                handle_list_footprint_libraries(&args, &test_ctx())
+                    .await
+                    .unwrap(),
+            ] {
+                let body: serde_json::Value = serde_json::from_str(&result_text(&result)).unwrap();
+                assert_eq!(body["count"], 1, "{}: {body}", selected.display());
+                assert_eq!(body["libraries"][0]["nickname"], "MyParts");
+            }
+
+            let info = handle_get_footprint_info(
+                &json!({"footprint_path": "MyParts:PAD", "project": selected}),
+                &test_ctx(),
+            )
+            .await
+            .unwrap();
+            assert!(!info.is_error, "{}: {info:?}", selected.display());
+        }
+
+        // Neither a folder nor a project file: not an empty project.
+        let args = json!({"project": parent.path().join("missing"), "scope": "project"});
+        assert!(
+            handle_list_symbol_libraries(&args, &test_ctx())
+                .await
+                .unwrap()
+                .is_error
+        );
+        assert!(
+            handle_list_footprint_libraries(&args, &test_ctx())
+                .await
+                .unwrap()
+                .is_error
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unknown_scope_is_refused_and_writes_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        for scope in [json!("Global"), json!("user"), json!(1)] {
+            let args = json!({
+                "library_path": tmp.path().join("Parts"), "nickname": "Parts",
+                "project": tmp.path(), "scope": scope
+            });
+            for result in [
+                handle_register_symbol_library(&args, &test_ctx())
+                    .await
+                    .unwrap(),
+                handle_register_footprint_library(&args, &test_ctx())
+                    .await
+                    .unwrap(),
+                handle_list_symbol_libraries(&args, &test_ctx())
+                    .await
+                    .unwrap(),
+                handle_list_footprint_libraries(&args, &test_ctx())
+                    .await
+                    .unwrap(),
+            ] {
+                assert!(result.is_error, "{scope}: {result:?}");
+                let body: serde_json::Value = serde_json::from_str(&result_text(&result)).unwrap();
+                assert_eq!(body["error"]["field"], "scope", "{body}");
+            }
+        }
+        // `all` selects tables to list; it does not name one to write.
+        let args = json!({
+            "library_path": tmp.path().join("Parts"), "nickname": "Parts",
+            "project": tmp.path(), "scope": "all"
+        });
+        let result = handle_register_symbol_library(&args, &test_ctx())
+            .await
+            .unwrap();
+        assert!(result.is_error);
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
+    }
+
+    // ── unregister_*_library ────────────────────────────────────────────────
+
+    /// A project directory whose two tables hold three libraries each, CRLF
+    /// and in the compact `(name …)(type …)` spelling KiCad also writes.
+    fn project_with_library_tables() -> tempfile::TempDir {
+        let tmp = tempfile::tempdir().unwrap();
+        for (file, root, ext) in [
+            ("sym-lib-table", "sym_lib_table", "kicad_sym"),
+            ("fp-lib-table", "fp_lib_table", "pretty"),
+        ] {
+            let table = format!(
+                "({root}\r\n\t(version 7)\r\n\
+                 \t(lib (name \"First\")(type \"KiCad\")(uri \"${{KIPRJMOD}}/First.{ext}\")(options \"\")(descr \"a (lib (name \\\"Old\\\")) note\"))\r\n\
+                 \t(lib (name \"Old\") (type \"KiCad\") (uri \"/gone/Old.{ext}\") (options \"\") (descr \"stale\") (hidden))\r\n\
+                 \t(lib (name \"Last\")(type \"KiCad\")(uri \"${{KIPRJMOD}}/Last.{ext}\")(options \"\")(descr \"\"))\r\n)\r\n"
+            );
+            std::fs::write(tmp.path().join(file), table).unwrap();
+        }
+        tmp
+    }
+
+    async fn unregister(kind: LibraryKind, args: serde_json::Value) -> (serde_json::Value, bool) {
+        let result = match kind {
+            LibraryKind::Symbol => handle_unregister_symbol_library(&args, &test_ctx()).await,
+            LibraryKind::Footprint => handle_unregister_footprint_library(&args, &test_ctx()).await,
+        }
+        .unwrap();
+        let text = result_text(&result);
+        let output = serde_json::from_str(&text).unwrap_or_else(|_| json!(text));
+        (output, result.is_error)
+    }
+
+    #[tokio::test]
+    async fn unregister_library_removes_one_entry_and_no_other_byte() {
+        for kind in [LibraryKind::Symbol, LibraryKind::Footprint] {
+            let tmp = project_with_library_tables();
+            let table = tmp.path().join(kind.table_filename());
+            let before = std::fs::read_to_string(&table).unwrap();
+
+            let (output, is_error) =
+                unregister(kind, json!({"nickname": "Old", "project": tmp.path()})).await;
+
+            assert!(!is_error, "{output}");
+            assert_eq!(output["state"], "removed");
+            assert_eq!(output["removed_entry"]["description"], "stale");
+            let expected: String = before
+                .split_inclusive('\n')
+                .filter(|line| !line.contains("/gone/"))
+                .collect();
+            assert_eq!(std::fs::read_to_string(&table).unwrap(), expected);
+            // No schematic or board to look in, so no claim about use.
+            assert_eq!(output["in_use"], serde_json::Value::Null);
+        }
+    }
+
+    #[test]
+    fn removing_an_entry_that_shares_its_line_keeps_the_rest_of_the_line() {
+        let table = "(fp_lib_table (lib (name \"A\")) (lib (name \"B\")))";
+        let (start, end, _) = find_lib_table_entry(table, "fp_lib_table", "B")
+            .unwrap()
+            .unwrap();
+        assert_eq!(&table[start..end], "(lib (name \"B\"))");
+    }
+
+    #[tokio::test]
+    async fn unregister_library_refuses_without_changing_the_table() {
+        let tmp = project_with_library_tables();
+        let table = tmp.path().join("sym-lib-table");
+        let before = std::fs::read_to_string(&table).unwrap();
+        let project = tmp.path();
+        for (args, field, needle) in [
+            (
+                json!({"nickname": "Nope", "project": project}),
+                "nickname",
+                "is not an entry of",
+            ),
+            // Nicknames are case-sensitive.
+            (
+                json!({"nickname": "old", "project": project}),
+                "nickname",
+                "is not an entry of",
+            ),
+            (json!({"project": project}), "nickname", "missing"),
+            (
+                json!({"nickname": "Old"}),
+                "project",
+                "required for project scope",
+            ),
+            (
+                json!({"nickname": "Old", "scope": "both", "project": project}),
+                "scope",
+                "global",
+            ),
+        ] {
+            let (output, is_error) = unregister(LibraryKind::Symbol, args.clone()).await;
+            assert!(is_error, "{args}: {output}");
+            assert_eq!(output["error"]["field"], field, "{args}: {output}");
+            assert!(output.to_string().contains(needle), "{args}: {output}");
+            assert_eq!(std::fs::read_to_string(&table).unwrap(), before, "{args}");
+        }
+
+        let duplicated = before.replace("\"Last\"", "\"Old\"");
+        std::fs::write(&table, &duplicated).unwrap();
+        let (output, is_error) = unregister(
+            LibraryKind::Symbol,
+            json!({"nickname": "Old", "project": project}),
+        )
+        .await;
+        assert!(is_error);
+        assert!(
+            output.to_string().contains("duplicate nickname"),
+            "{output}"
+        );
+        assert_eq!(std::fs::read_to_string(&table).unwrap(), duplicated);
+
+        std::fs::remove_file(&table).unwrap();
+        let (output, is_error) = unregister(
+            LibraryKind::Symbol,
+            json!({"nickname": "Old", "project": project}),
+        )
+        .await;
+        assert!(is_error);
+        assert!(output.to_string().contains("there is no table"), "{output}");
+        assert!(!table.exists(), "a refusal must not create a table");
+    }
+
+    #[tokio::test]
+    async fn unregister_library_reports_remaining_uses_in_the_whole_project() {
+        // The child sheet is in a subdirectory that only the hierarchy leads to.
+        let child = "(kicad_sch\n\t(version 20250610)\n\t(symbol\n\t\t(lib_id \"Old:R\")\n\t\t(property \"Footprint\" \"Old:R_0603\"\n\t\t\t(at 0 0 0)\n\t\t)\n\t)\n)\n";
+        let root = "(kicad_sch\n\t(version 20250610)\n\t(symbol\n\t\t(lib_id \"Older:R\")\n\t\t(property \"Value\" \"Old:R\")\n\t)\n\t(sheet\n\t\t(property \"Sheetname\" \"Child\")\n\t\t(property \"Sheetfile\" \"sheets/child.kicad_sch\")\n\t)\n)\n";
+        let board = "(kicad_pcb\n\t(version 20260206)\n\t(footprint \"Old:R_0603\"\n\t\t(layer \"F.Cu\")\n\t)\n\t(footprint \"Last:C\")\n)\n";
+        for (kind, users) in [
+            (LibraryKind::Symbol, vec!["child.kicad_sch"]),
+            (
+                LibraryKind::Footprint,
+                vec!["main.kicad_pcb", "child.kicad_sch"],
+            ),
+        ] {
+            let tmp = project_with_library_tables();
+            let project = tmp.path().join("main.kicad_pro");
+            std::fs::create_dir(tmp.path().join("sheets")).unwrap();
+            std::fs::write(&project, "{}").unwrap();
+            std::fs::write(tmp.path().join("main.kicad_sch"), root).unwrap();
+            std::fs::write(tmp.path().join("main.kicad_pcb"), board).unwrap();
+            let child_path = tmp.path().join("sheets/child.kicad_sch");
+            std::fs::write(&child_path, child).unwrap();
+
+            let (output, is_error) =
+                unregister(kind, json!({"nickname": "Old", "project": project})).await;
+            assert!(!is_error, "{output}");
+            assert_eq!(output["in_use"], true, "{output}");
+            let used_by: Vec<_> = output["used_by"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|used| {
+                    assert_eq!(used["count"], 1);
+                    let file = Path::new(used["file"].as_str().unwrap());
+                    file.file_name().unwrap().to_str().unwrap().to_string()
+                })
+                .collect();
+            assert_eq!(used_by, users);
+
+            let (output, _) =
+                unregister(kind, json!({"nickname": "First", "project": project})).await;
+            assert_eq!(output["in_use"], false, "{output}");
+
+            // An unreadable sheet leaves the question open, not answered "no".
+            std::fs::remove_file(&child_path).unwrap();
+            let (output, is_error) =
+                unregister(kind, json!({"nickname": "Last", "project": project})).await;
+            assert!(!is_error, "{output}");
+            assert_eq!(output["unchecked_files"].as_array().unwrap().len(), 1);
+            let expected = match kind {
+                LibraryKind::Symbol => serde_json::Value::Null,
+                // The board still answers it.
+                LibraryKind::Footprint => json!(true),
+            };
+            assert_eq!(output["in_use"], expected, "{output}");
+        }
+    }
+
+    #[test]
+    fn unregister_library_global_scope_edits_only_the_global_table() {
+        let global = project_with_library_tables();
+        let project = project_with_library_tables();
+        let read = |dir: &tempfile::TempDir| {
+            std::fs::read_to_string(dir.path().join("fp-lib-table")).unwrap()
+        };
+        let before = read(&project);
+        let global_table = global.path().join("fp-lib-table");
+
+        let result = unregister_library(
+            &json!({"nickname": "Old", "scope": "global", "project": project.path()}),
+            LibraryKind::Footprint,
+            global_table.clone(),
+        )
+        .unwrap();
+        assert!(!result.is_error, "{result:?}");
+        assert!(!read(&global).contains("/gone/"));
+        assert_eq!(read(&project), before);
+
+        // An entry of an included table is listed, but is not this table's.
+        let nested = format!(
+            "(fp_lib_table\n\t(version 7)\n\t(lib (name \"KiCad\") (type \"Table\") (uri \"{}\") (options \"\") (descr \"\"))\n)\n",
+            portable_uri(&project.path().join("fp-lib-table"))
+        );
+        std::fs::write(&global_table, &nested).unwrap();
+        let result = unregister_library(
+            &json!({"nickname": "Old", "scope": "global"}),
+            LibraryKind::Footprint,
+            global_table,
+        )
+        .unwrap();
+        assert!(result.is_error);
+        assert!(result_text(&result).contains("another table that this one includes"));
+        assert_eq!(read(&global), nested);
+        assert_eq!(read(&project), before);
+    }
+
     const DUPLICATE_PAD_FOOTPRINT: &str = r#"(footprint "DualSocket"
   (version 20240108)
   (generator "pcbnew")
@@ -6275,9 +7936,10 @@ mod tests {
             properties["zone_connect"]["enum"],
             json!(["inherited", "solid", "thermal", "none"])
         );
+        assert_eq!(tool.input_schema["required"], json!(["footprint_path"]));
         assert_eq!(
-            tool.input_schema["required"],
-            json!(["footprint_path", "pad_number"])
+            properties["pads"]["items"]["required"],
+            json!(["pad_number"])
         );
     }
 
@@ -6460,6 +8122,171 @@ mod tests {
             assert_eq!(output["error"]["kind"], "invalid_argument");
             assert_eq!(output["error"]["field"], "zone_connect");
             assert_eq!(std::fs::read_to_string(&path).unwrap(), ZONE_CONNECT_SOLID);
+        }
+    }
+
+    // KiCad 10.0.8 wrote both; provenance in
+    // tests/fixtures/pad_shapes_kicad10.README.md.
+    const PAD_SHAPES: &str = include_str!("../../tests/fixtures/pad_shapes_kicad10.kicad_mod");
+    const PAD_SHAPES_EDITED: &str =
+        include_str!("../../tests/fixtures/pad_shapes_edited_kicad10.kicad_mod");
+
+    /// Run `edit_footprint_pad` on a copy of `source`, returning the parsed
+    /// response, whether it was an error, and the file afterwards.
+    async fn edit_pads(
+        source: &str,
+        mut args: serde_json::Value,
+    ) -> (serde_json::Value, bool, String) {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("PadShapes.kicad_mod");
+        std::fs::write(&path, source).unwrap();
+        args["footprint_path"] = json!(path);
+        let result = handle_edit_footprint_pad(&args, &test_ctx()).await.unwrap();
+        (
+            serde_json::from_str(&result_text(&result)).unwrap(),
+            result.is_error,
+            std::fs::read_to_string(&path).unwrap(),
+        )
+    }
+
+    fn pad_shape_edits() -> serde_json::Value {
+        json!([
+            {"pad_number": "1", "x": 1.5, "chamfer_corners": ["top_right"]},
+            {"pad_number": "2", "roundrect_rratio": 0.1, "chamfer_ratio": 0.3,
+             "chamfer_corners": ["bottom_right", "bottom_left"]},
+            {"pad_number": "3", "rotation": 0, "shape": "roundrect", "roundrect_rratio": 0,
+             "chamfer_corners": ["top_left", "top_right"]},
+            {"pad_number": "4", "rotation": -315, "chamfer_corners": []}
+        ])
+    }
+
+    #[tokio::test]
+    async fn edit_footprint_pad_edits_several_pads_as_kicad_writes_them() {
+        for (source, kicad) in [
+            (PAD_SHAPES.to_string(), PAD_SHAPES_EDITED.to_string()),
+            (
+                PAD_SHAPES.replace('\n', "\r\n"),
+                PAD_SHAPES_EDITED.replace('\n', "\r\n"),
+            ),
+        ] {
+            let (output, is_error, after) =
+                edit_pads(&source, json!({"pads": pad_shape_edits()})).await;
+            assert!(!is_error, "{output}");
+            assert_eq!(output["updated_count"], 4);
+            assert_eq!(
+                output["pads"][1],
+                json!({"number": "2", "shape": "roundrect", "x": -1.5, "y": 1.0,
+                       "rotation": 0.0, "width": 1.2, "height": 0.6,
+                       "zone_connect": "inherited", "roundrect_rratio": 0.1,
+                       "chamfer_ratio": 0.3,
+                       "chamfer_corners": ["bottom_left", "bottom_right"]})
+            );
+            assert_eq!(output["pads"][3]["rotation"], 45.0);
+            assert_eq!(after, with_kicad_pads(&source, &kicad));
+        }
+    }
+
+    #[tokio::test]
+    async fn edit_footprint_pad_moves_a_chamfer_with_the_single_pad_arguments() {
+        let (output, is_error, after) = edit_pads(
+            PAD_SHAPES,
+            json!({"pad_number": "1", "chamfer_corners": ["bottom_right"]}),
+        )
+        .await;
+        assert!(!is_error, "{output}");
+        assert_eq!(output["pad"], "1");
+        assert_eq!(
+            output["pads"][0]["chamfer_corners"],
+            json!(["bottom_right"])
+        );
+        assert_eq!(
+            after,
+            PAD_SHAPES.replace("(chamfer top_left)", "(chamfer bottom_right)")
+        );
+
+        // Naming the shape again does not lose the chamfer's size.
+        let (output, _, after) = edit_pads(
+            PAD_SHAPES,
+            json!({"pad_number": "1", "shape": "roundrect", "chamfer_corners": ["top_right"]}),
+        )
+        .await;
+        assert_eq!(output["pads"][0]["chamfer_ratio"], 0.25);
+        assert_eq!(
+            after,
+            PAD_SHAPES.replace("(chamfer top_left)", "(chamfer top_right)")
+        );
+    }
+
+    #[tokio::test]
+    async fn edit_footprint_pad_looks_every_pad_up_before_editing_any() {
+        let (output, is_error, after) = edit_pads(
+            PAD_SHAPES,
+            json!({"pads": [{"pad_number": "1", "new_number": "5"},
+                            {"pad_number": "5", "new_number": "1"}]}),
+        )
+        .await;
+        assert!(!is_error, "{output}");
+        assert_eq!(
+            after,
+            PAD_SHAPES
+                .replace("(pad \"1\"", "(pad \"tmp\"")
+                .replace("(pad \"5\"", "(pad \"1\"")
+                .replace("(pad \"tmp\"", "(pad \"5\"")
+        );
+    }
+
+    #[tokio::test]
+    async fn edit_footprint_pad_applies_all_edits_or_none() {
+        // Every case but the first few starts with an edit that would succeed.
+        let good = json!({"pad_number": "1", "x": 9.0});
+        for (args, field) in [
+            (json!({}), "pad_number"),
+            (json!({"pads": []}), "pads"),
+            (json!({"pads": [good], "pad_number": "2"}), "pad_number"),
+            (json!({"pads": [good], "x": 1.0}), "x"),
+            (json!({"pads": [good, {"x": 1.0}]}), "pads[1].pad_number"),
+            (
+                json!({"pads": [good, {"pad_number": "99", "x": 1.0}]}),
+                "pads[1].pad_number",
+            ),
+            (
+                json!({"pads": [good, {"pad_number": "1", "y": 1.0}]}),
+                "pads[1].pad_number",
+            ),
+            (
+                json!({"pads": [good, {"pad_number": "5", "chamfer_corners": ["top_left"]}]}),
+                "pads[1].chamfer_corners",
+            ),
+            (
+                json!({"pads": [good, {"pad_number": "5", "roundrect_rratio": 0.1}]}),
+                "pads[1].roundrect_rratio",
+            ),
+            (
+                json!({"pads": [good, {"pad_number": "2", "chamfer_ratio": 0.1}]}),
+                "pads[1].chamfer_ratio",
+            ),
+            (
+                json!({"pads": [good, {"pad_number": "2", "chamfer_corners": ["left"]}]}),
+                "pads[1].chamfer_corners",
+            ),
+            (
+                json!({"pads": [good, {"pad_number": "2", "chamfer_ratio": 0.6}]}),
+                "pads[1].chamfer_ratio",
+            ),
+            (
+                json!({"pads": [good, {"pad_number": "2", "roundrect_rratio": -0.1}]}),
+                "pads[1].roundrect_rratio",
+            ),
+            (
+                json!({"pads": [good, {"pad_number": "2", "rotation": "90"}]}),
+                "pads[1].rotation",
+            ),
+        ] {
+            let (output, is_error, after) = edit_pads(PAD_SHAPES, args.clone()).await;
+            assert!(is_error, "{args}: {output}");
+            assert_eq!(output["error"]["kind"], "invalid_argument", "{args}");
+            assert_eq!(output["error"]["field"], field, "{args}: {output}");
+            assert_eq!(after, PAD_SHAPES, "{args}");
         }
     }
 
@@ -6813,6 +8640,51 @@ mod tests {
             konnect_sexp::parser::parse_sexp(&c).is_ok(),
             "generated footprint doesn't parse"
         );
+    }
+
+    /// KiCad 10.0.8 reads each of these escaped values back unchanged, and
+    /// cannot load the library at all when a quote is written as it is.
+    #[tokio::test]
+    async fn create_footprint_escapes_every_text_value() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path().join("ESC.kicad_mod");
+        let text = "A\"B\\nC)(";
+        let args = json!({
+            "output": out.to_string_lossy(), "name": "ESC (1)", "description": text,
+            "pads": [{"number": text, "type": "smd", "shape": "rect",
+                      "x": 0.0, "y": 0.0, "width": 1.0, "height": 1.0}],
+            "model": {"path": text}
+        });
+        let result = handle_create_footprint(&args, &test_ctx()).await.unwrap();
+        assert!(!result.is_error, "{result:?}");
+
+        let written = std::fs::read_to_string(&out).unwrap();
+        let root = parse_sexp(&written).unwrap();
+        let first = |tag: &str| root.find(tag).and_then(|node| node.get(1)?.as_str());
+        assert_eq!(root.get(1).and_then(SexpNode::as_str), Some("ESC (1)"));
+        assert_eq!(first("descr"), Some(text), "{written}");
+        assert_eq!(first("pad"), Some(text), "{written}");
+        assert_eq!(first("model"), Some(text), "{written}");
+        assert_eq!(root.find_all("pad").len(), 1);
+    }
+
+    /// The characters `FOOTPRINT::IsLibNameValid` rejects in KiCad 10.
+    #[tokio::test]
+    async fn create_footprint_refuses_a_name_kicad_cannot_store() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path().join("new").join("NAMED.kicad_mod");
+        for character in ['%', '$', '<', '>', '"', '\\', '/', ':', '\t', '\n', '\r'] {
+            let args = json!({
+                "output": out.to_string_lossy(), "name": format!("A{character}B"),
+                "pads": [{"number": "1", "type": "smd", "shape": "rect",
+                          "x": 0.0, "y": 0.0, "width": 1.0, "height": 1.0}]
+            });
+            let result = handle_create_footprint(&args, &test_ctx()).await.unwrap();
+            assert!(result.is_error, "{character:?}: {result:?}");
+            let body: serde_json::Value = serde_json::from_str(&result_text(&result)).unwrap();
+            assert_eq!(body["error"]["field"], "name", "{body}");
+        }
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
     }
 
     #[test]
@@ -8199,6 +10071,7 @@ mod tests {
             "\t(symbol \"T1\"\r\n",
             "\t\t(property \"Reference\" \"Q\" (at 0 5.08 0))\r\n",
             "\t\t(property \"Value\" \"T1\" (at 0 -5.08 0))\r\n",
+            "\t\t(property private \"Note\" \"inside\" (at 0 0 0))\r\n",
             "\t\t(symbol \"T1_1_1\"\r\n",
             "\t\t\t(pin input line (at -5.08 2.54 0) (length 2.54) (name \"G\") (number \"1\"))\r\n",
             "\t\t\t(pin output line (at 5.08 0 180) (length 2.54) (name \"S\") (number \"3\"))\r\n",
@@ -8234,6 +10107,7 @@ mod tests {
         assert_eq!(g_pin["name"], "G", "{g_pin}");
         assert_eq!(out["properties"]["Reference"], "Q", "{out}");
         assert_eq!(out["properties"]["Value"], "T1", "{out}");
+        assert_eq!(out["properties"]["Note"], "inside", "{out}");
     }
 
     const EXTENDS_DERIVED_LIB: &str = "\
@@ -9273,6 +11147,504 @@ mod tests {
         );
     }
 
+    /// KiCad 10.0.8 reads each of these escaped values back unchanged, and
+    /// cannot load the library at all when a quote is written as it is.
+    #[tokio::test]
+    async fn create_symbol_escapes_every_text_value() {
+        let text = "A\"B\\nC)(";
+        let pin = |number: &str| json!({"number": format!("{number}\"\\"), "name": text, "type": "input"});
+        for body in [
+            json!({"pins": [pin("1")]}),
+            json!({"units": [{"pins": [pin("1")]}], "power_pins": [
+                {"number": "9\"\\", "name": text, "type": "power_in", "x": 0, "y": 0}
+            ]}),
+            json!({"glyph": "inverter", "pins": [
+                pin("1"),
+                {"number": "2\"\\", "name": text, "type": "output"}
+            ]}),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let lib = tmp.path().join("escaped.kicad_sym");
+            let mut args = json!({
+                "library_path": lib.to_string_lossy(),
+                "name": "ESC", "reference_prefix": "U\"\\", "value": text, "datasheet": text
+            });
+            args.as_object_mut()
+                .unwrap()
+                .extend(body.as_object().unwrap().clone());
+            let result = handle_create_symbol(&args, &test_ctx()).await.unwrap();
+            assert!(!result.is_error, "{result:?}");
+
+            let written = std::fs::read_to_string(&lib).unwrap();
+            let root = parse_sexp(&written).unwrap();
+            assert_eq!(top_level_symbol_names(&written).unwrap(), ["ESC"]);
+            let symbol = root.find("symbol").unwrap();
+            let property = |name: &str| {
+                symbol
+                    .find_all("property")
+                    .into_iter()
+                    .find(|p| p.get(1).and_then(SexpNode::as_str) == Some(name))
+                    .and_then(|p| p.get(2)?.as_str())
+            };
+            assert_eq!(property("Reference"), Some("U\"\\"), "{written}");
+            assert_eq!(property("Value"), Some(text), "{written}");
+            assert_eq!(property("Datasheet"), Some(text), "{written}");
+            let pins = descendants_with_head(symbol, "pin");
+            assert!(!pins.is_empty());
+            for pin in pins {
+                assert_eq!(pin.find_str("name"), Some(text), "{written}");
+                assert!(
+                    pin.find_str("number").unwrap().ends_with("\"\\"),
+                    "{written}"
+                );
+            }
+        }
+    }
+
+    /// KiCad refuses to load a library that holds a symbol named with one of
+    /// these characters, escaped or not; it stores its own token instead.
+    #[tokio::test]
+    async fn create_symbol_stores_a_name_with_reserved_characters_as_kicad_does() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = tmp.path().join("named.kicad_sym");
+        let args = json!({
+            "library_path": lib.to_string_lossy(),
+            "name": "A\"B\\C:D<E>F/G", "reference_prefix": "U",
+            "pins": [{"number": "1", "name": "IN", "type": "input"}]
+        });
+        let result = handle_create_symbol(&args, &test_ctx()).await.unwrap();
+        assert!(!result.is_error, "{result:?}");
+
+        let stored = "A{dblquote}B{backslash}C{colon}D{lt}E{gt}F/G";
+        let body: serde_json::Value = serde_json::from_str(&result_text(&result)).unwrap();
+        assert_eq!(body["symbol"], stored);
+        let written = std::fs::read_to_string(&lib).unwrap();
+        assert_eq!(top_level_symbol_names(&written).unwrap(), [stored]);
+        assert!(
+            written.contains(&format!("(symbol \"{stored}_0_1\"")),
+            "{written}"
+        );
+        // The Value field is ordinary text, so it keeps the name as given.
+        assert!(
+            written.contains("(property \"Value\" \"A\\\"B\\\\C:D<E>F/G\""),
+            "{written}"
+        );
+    }
+
+    #[tokio::test]
+    async fn create_symbol_refuses_a_name_with_control_characters() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = tmp.path().join("control.kicad_sym");
+        let args = json!({
+            "library_path": lib.to_string_lossy(), "name": "A\nB", "reference_prefix": "U",
+            "pins": [{"number": "1", "name": "IN", "type": "input"}]
+        });
+        let result = handle_create_symbol(&args, &test_ctx()).await.unwrap();
+        let body: serde_json::Value = serde_json::from_str(&result_text(&result)).unwrap();
+        assert_eq!(body["error"]["field"], "name", "{body}");
+        assert!(!lib.exists());
+    }
+
+    // ── edit_symbol_pin ─────────────────────────────────────────────────────
+
+    const EDIT_SYMBOL_PIN_LIB: &str =
+        include_str!("../../tests/fixtures/edit_symbol_pin_kicad10.kicad_sym");
+
+    /// Run `edit_symbol_pin` on a copy of `source`, returning the result and
+    /// the file as it is afterwards.
+    async fn edit_symbol_pin(
+        source: &str,
+        symbol: &str,
+        pin: &str,
+        change: serde_json::Value,
+    ) -> (CallToolResult, String) {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = tmp.path().join("Parts.kicad_sym");
+        std::fs::write(&lib, source).unwrap();
+        let mut args = json!({
+            "library_path": lib.display().to_string(),
+            "symbol_name": symbol,
+            "pin_number": pin
+        });
+        args.as_object_mut()
+            .unwrap()
+            .extend(change.as_object().unwrap().clone());
+        let result = handle_edit_symbol_pin(&args, &test_ctx()).await.unwrap();
+        (result, std::fs::read_to_string(&lib).unwrap())
+    }
+
+    /// `source` with the only occurrence of `from` after `anchor` replaced.
+    /// Independent of the code under test: plain text, spelled out per case.
+    fn replace_after(source: &str, anchor: &str, from: &str, to: &str) -> String {
+        assert_eq!(source.matches(anchor).count(), 1, "{anchor}");
+        let (before, after) = source.split_at(source.find(anchor).unwrap());
+        assert!(after.contains(from), "{from}");
+        format!("{before}{}", after.replacen(from, to, 1))
+    }
+
+    #[tokio::test]
+    async fn edit_symbol_pin_changes_each_field_and_no_other_byte() {
+        // Pin 2 is PART's only passive pin.
+        let anchor = "(pin passive line";
+        let cases = [
+            (json!({"name": "NC"}), "\"RSV\"", "\"NC\""),
+            (json!({"name": ""}), "\"RSV\"", "\"\""),
+            (json!({"name": "A\\\"B"}), "\"RSV\"", "\"A\\\\\\\"B\""),
+            (
+                json!({"new_number": "A1"}),
+                "(number \"2\"",
+                "(number \"A1\"",
+            ),
+            (json!({"type": "no_connect"}), "passive", "no_connect"),
+            (json!({"style": "inverted"}), "line", "inverted"),
+            (json!({"x": -10.16}), "-7.62 -2.54 0", "-10.16 -2.54 0"),
+            (json!({"y": 0}), "-7.62 -2.54 0", "-7.62 0 0"),
+            (json!({"angle": 90}), "-7.62 -2.54 0", "-7.62 -2.54 90"),
+            (json!({"length": 5.08}), "(length 2.54)", "(length 5.08)"),
+        ];
+        let crlf = EDIT_SYMBOL_PIN_LIB.replace('\n', "\r\n");
+        for source in [EDIT_SYMBOL_PIN_LIB, crlf.as_str()] {
+            for (change, from, to) in &cases {
+                let (result, after) = edit_symbol_pin(source, "PART", "2", change.clone()).await;
+                assert!(!result.is_error, "{change}: {result:?}");
+                assert_eq!(after, replace_after(source, anchor, from, to), "{change}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn edit_symbol_pin_applies_every_field_at_once_and_reports_the_pin_as_written() {
+        let (result, after) = edit_symbol_pin(
+            EDIT_SYMBOL_PIN_LIB,
+            "PART",
+            "2",
+            json!({"new_number": "9", "name": "~{EN}", "type": "input", "style": "clock",
+                   "x": 0, "y": 7.62, "angle": 270.0, "length": 3.81}),
+        )
+        .await;
+        assert!(!result.is_error, "{result:?}");
+        let body: serde_json::Value = serde_json::from_str(&result_text(&result)).unwrap();
+        assert_eq!(
+            body["pin"],
+            json!({"number": "9", "name": "~{EN}", "type": "input", "style": "clock",
+                   "x": 0.0, "y": 7.62, "angle": 270.0, "length": 3.81})
+        );
+        assert_eq!(
+            body["previous"],
+            json!({"number": "2", "name": "RSV", "type": "passive", "style": "line",
+                   "x": -7.62, "y": -2.54, "angle": 0.0, "length": 2.54})
+        );
+        assert_eq!(body["changed"], json!(true));
+        assert!(
+            after.contains("(pin input clock\n\t\t\t\t(at 0 7.62 270)\n\t\t\t\t(length 3.81)\n"),
+            "{after}"
+        );
+    }
+
+    #[tokio::test]
+    async fn edit_symbol_pin_uses_unit_and_body_style_to_pick_one_drawing() {
+        // Pin 1 is drawn in both body styles of unit 1.
+        let (result, after) = edit_symbol_pin(
+            EDIT_SYMBOL_PIN_LIB,
+            "GATE",
+            "1",
+            json!({"unit": 1, "type": "bidirectional"}),
+        )
+        .await;
+        let body: serde_json::Value = serde_json::from_str(&result_text(&result)).unwrap();
+        assert!(result.is_error);
+        assert_eq!(body["error"]["kind"], "ambiguous_target", "{body}");
+        assert_eq!(
+            body["error"]["candidates"],
+            json!([
+                "unit 1, body_style 1, name 'A\\B_(in)', at (-7.62, 0)",
+                "unit 1, body_style 2, name 'A\\B_(in)', at (-7.62, 0)"
+            ])
+        );
+        assert_eq!(after, EDIT_SYMBOL_PIN_LIB);
+
+        let (result, after) = edit_symbol_pin(
+            EDIT_SYMBOL_PIN_LIB,
+            "GATE",
+            "1",
+            json!({"body_style": 2, "type": "bidirectional"}),
+        )
+        .await;
+        assert!(!result.is_error, "{result:?}");
+        assert_eq!(
+            after,
+            replace_after(
+                EDIT_SYMBOL_PIN_LIB,
+                "(symbol \"GATE_1_2\"",
+                "(pin input",
+                "(pin bidirectional"
+            )
+        );
+
+        // The same number in two units needs `unit`.
+        let shared = EDIT_SYMBOL_PIN_LIB.replace("(number \"14\"", "(number \"1\"");
+        let (result, after) =
+            edit_symbol_pin(&shared, "GATE", "1", json!({"unit": 3, "name": "V"})).await;
+        assert!(!result.is_error, "{result:?}");
+        assert_eq!(after, shared.replace("\"VCC\"", "\"V\""));
+    }
+
+    #[tokio::test]
+    async fn edit_symbol_pin_refuses_without_changing_the_file() {
+        for (symbol, pin, change, kind, needle) in [
+            (
+                "NOPE",
+                "1",
+                json!({"name": "X"}),
+                "invalid_argument",
+                "'NOPE' was not found",
+            ),
+            // A sub-symbol is not a library symbol.
+            (
+                "PART_1_1",
+                "1",
+                json!({"name": "X"}),
+                "invalid_argument",
+                "was not found",
+            ),
+            (
+                "PART",
+                "99",
+                json!({"name": "X"}),
+                "invalid_argument",
+                "no pin '99'",
+            ),
+            (
+                "PART",
+                "1",
+                json!({"name": "X", "unit": 2}),
+                "invalid_argument",
+                "unit 1, body_style 1",
+            ),
+            (
+                "GATE_ALT",
+                "7",
+                json!({"name": "X"}),
+                "invalid_argument",
+                "inherits them from 'GATE'",
+            ),
+            // Stacked pins sharing a number cannot be told apart.
+            (
+                "PART",
+                "3",
+                json!({"name": "X", "unit": 1, "body_style": 1}),
+                "ambiguous_target",
+                "2 pins",
+            ),
+            (
+                "PART",
+                "1",
+                json!({"new_number": "2"}),
+                "invalid_argument",
+                "already exists",
+            ),
+            (
+                "PART",
+                "1",
+                json!({"new_number": ""}),
+                "invalid_argument",
+                "non-empty",
+            ),
+            (
+                "PART",
+                "1",
+                json!({"new_number": "1 2"}),
+                "invalid_argument",
+                "whitespace",
+            ),
+            (
+                "PART",
+                "1",
+                json!({"name": "A B"}),
+                "invalid_argument",
+                "underscores",
+            ),
+            (
+                "PART",
+                "1",
+                json!({"type": "not_connected"}),
+                "invalid_argument",
+                "no_connect",
+            ),
+            (
+                "PART",
+                "1",
+                json!({"style": "wavy"}),
+                "invalid_argument",
+                "inverted",
+            ),
+            ("PART", "1", json!({"angle": 45}), "invalid_argument", "270"),
+            (
+                "PART",
+                "1",
+                json!({"length": -1}),
+                "invalid_argument",
+                "negative",
+            ),
+            ("PART", "1", json!({"x": "1"}), "invalid_argument", "number"),
+            (
+                "PART",
+                "1",
+                json!({}),
+                "invalid_argument",
+                "nothing to change",
+            ),
+        ] {
+            let (result, after) =
+                edit_symbol_pin(EDIT_SYMBOL_PIN_LIB, symbol, pin, change.clone()).await;
+            let text = result_text(&result);
+            assert!(result.is_error, "{symbol} {pin} {change}: {text}");
+            let body: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(body["error"]["kind"], kind, "{change}: {text}");
+            assert!(text.contains(needle), "{symbol} {pin} {change}: {text}");
+            assert_eq!(after, EDIT_SYMBOL_PIN_LIB, "{symbol} {pin} {change}");
+        }
+
+        let footprint = "(footprint \"X\" (pad \"1\" smd rect))";
+        let (result, after) = edit_symbol_pin(footprint, "X", "1", json!({"name": "Y"})).await;
+        assert!(result_text(&result).contains("not a KiCad symbol library"));
+        assert_eq!(after, footprint);
+    }
+
+    #[tokio::test]
+    async fn edit_symbol_pin_allows_a_shared_number_where_kicad_does() {
+        // Other units are separate drawings.
+        let (result, _) = edit_symbol_pin(
+            EDIT_SYMBOL_PIN_LIB,
+            "GATE",
+            "4",
+            json!({"body_style": 1, "new_number": "1"}),
+        )
+        .await;
+        assert!(!result.is_error, "{result:?}");
+
+        let jumpers = replace_after(
+            EDIT_SYMBOL_PIN_LIB,
+            "(symbol \"PART\"",
+            "(duplicate_pin_numbers_are_jumpers no)",
+            "(duplicate_pin_numbers_are_jumpers yes)",
+        );
+        let (result, _) = edit_symbol_pin(&jumpers, "PART", "1", json!({"new_number": "2"})).await;
+        assert!(!result.is_error, "{result:?}");
+    }
+
+    #[tokio::test]
+    async fn delete_symbol_finds_tab_indented_kicad_saved_symbols() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = tmp.path().join("tabs.kicad_sym");
+        let body = "(kicad_symbol_lib\r\n\t(version 20251024)\r\n\
+            \t(symbol \"A\"\r\n\t\t(property \"Value\" \"x (y)\")\r\n\
+            \t\t(symbol \"A_1_1\"\r\n\t\t\t(pin passive line (at 0 0 0) (length 2.54) (name \"P\") (number \"1\"))\r\n\t\t)\r\n\t)\r\n\
+            \t(symbol \"B\"\r\n\t\t(symbol \"B_1_1\")\r\n\t)\r\n)\r\n";
+        std::fs::write(&lib, body).unwrap();
+        let ctx = test_ctx();
+
+        let nested = json!({"library_path": lib.to_string_lossy(), "symbol_name": "A_1_1"});
+        assert!(
+            handle_delete_symbol(&nested, &ctx).await.is_err(),
+            "a unit sub-symbol is not a library symbol"
+        );
+
+        let args = json!({"library_path": lib.to_string_lossy(), "symbol_name": "A"});
+        let res = handle_delete_symbol(&args, &ctx).await.unwrap();
+        assert!(!res.is_error, "handler errored: {:?}", res.content);
+        let after = std::fs::read_to_string(&lib).unwrap();
+        assert_eq!(top_level_symbol_names(&after).unwrap(), ["B"]);
+        assert_eq!(
+            after,
+            "(kicad_symbol_lib\r\n\t(version 20251024)\r\n\t(symbol \"B\"\r\n\t\t(symbol \"B_1_1\")\r\n\t)\r\n)\r\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_symbol_ignores_brackets_in_text_and_keeps_every_other_byte() {
+        const LIBRARY: &str =
+            include_str!("../../tests/fixtures/reference_prefix_kicad10/Device.kicad_sym");
+        let names = top_level_symbol_names(LIBRARY).unwrap();
+        assert!(!names.is_empty());
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = tmp.path().join("Parts.kicad_sym");
+        // Unbalanced on purpose: counting these would end the symbol early or
+        // run past it.
+        let doomed = "\t(symbol \"DOOMED\"\n\t\t(property \"Value\" \"a) b)) \\\" (\")\n\t\t(property \"Note\" \"((( :-(\")\n\t)\n";
+        for (source, doomed) in [
+            (LIBRARY.to_string(), doomed.to_string()),
+            (LIBRARY.replace('\n', "\r\n"), doomed.replace('\n', "\r\n")),
+        ] {
+            // Before the first symbol, and after the last.
+            for at in [
+                source.find("\t(symbol \"").unwrap(),
+                source.trim_end().rfind(')').unwrap(),
+            ] {
+                std::fs::write(&lib, format!("{}{doomed}{}", &source[..at], &source[at..]))
+                    .unwrap();
+                let args = json!({"library_path": lib.to_string_lossy(), "symbol_name": "DOOMED"});
+                let result = handle_delete_symbol(&args, &test_ctx()).await.unwrap();
+                assert!(!result.is_error, "{result:?}");
+                assert_eq!(std::fs::read_to_string(&lib).unwrap(), source);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn delete_symbol_refuses_a_symbol_that_others_extend() {
+        let base = "\t(symbol \"BASE\"\n\t\t(property \"Value\" \"BASE\")\n\t\t(symbol \"BASE_1_1\")\n\t)\n";
+        let derived = |name: &str, from: &str| {
+            format!("\t(symbol \"{name}\"\n\t\t(extends \"{from}\")\n\t\t(property \"Value\" \"{name}\")\n\t)\n")
+        };
+        let library =
+            |symbols: &str| format!("(kicad_symbol_lib\n\t(version 20251024)\n{symbols})\n");
+        async fn delete(lib: &Path, name: &str) -> (bool, String) {
+            let args = json!({"library_path": lib, "symbol_name": name});
+            let result = handle_delete_symbol(&args, &test_ctx()).await.unwrap();
+            (result.is_error, result_text(&result))
+        }
+
+        // One file holding everything.
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = tmp.path().join("Parts.kicad_sym");
+        let source = library(&format!(
+            "{base}{}{}{}",
+            derived("CHILD_A", "BASE"),
+            derived("CHILD_B", "BASE"),
+            derived("GRANDCHILD", "CHILD_A")
+        ));
+        std::fs::write(&lib, &source).unwrap();
+        let (is_error, text) = delete(&lib, "BASE").await;
+        assert!(is_error, "{text}");
+        let body: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(body["error"]["field"], "symbol_name", "{body}");
+        assert!(text.contains("CHILD_A, CHILD_B"), "{text}");
+        assert!(!text.contains("GRANDCHILD"), "{text}");
+        assert_eq!(std::fs::read_to_string(&lib).unwrap(), source);
+
+        // Derived symbols first, and then the base can go.
+        for name in ["GRANDCHILD", "CHILD_A", "CHILD_B", "BASE"] {
+            let (is_error, text) = delete(&lib, name).await;
+            assert!(!is_error, "{name}: {text}");
+        }
+        assert_eq!(std::fs::read_to_string(&lib).unwrap(), library(""));
+
+        // A `.kicad_symdir` library keeps one symbol per file.
+        let symdir = tmp.path().join("Parts.kicad_symdir");
+        std::fs::create_dir(&symdir).unwrap();
+        let lib = symdir.join("BASE.kicad_sym");
+        std::fs::write(&lib, library(base)).unwrap();
+        std::fs::write(
+            symdir.join("CHILD_A.kicad_sym"),
+            library(&derived("CHILD_A", "BASE")),
+        )
+        .unwrap();
+        let (is_error, text) = delete(&lib, "BASE").await;
+        assert!(is_error && text.contains("CHILD_A"), "{text}");
+        assert_eq!(std::fs::read_to_string(&lib).unwrap(), library(base));
+    }
+
     #[tokio::test]
     async fn glyph_falls_back_to_rectangle_on_incompatible_pins() {
         // A NAND glyph given 3 inputs can't be drawn as a 2-input gate; it falls
@@ -9946,6 +12318,7 @@ mod argument_error_kind_tests {
         for (tool_name, args, field) in cases {
             let def = tools()
                 .into_iter()
+                .chain(table_tools())
                 .find(|t| t.name == tool_name)
                 .unwrap_or_else(|| panic!("{tool_name} is registered"));
 

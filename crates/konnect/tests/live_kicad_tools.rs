@@ -474,7 +474,7 @@ fn footprint_library_update_apply_then_dry_run_is_noop() {
     let mut mcp = McpProcess::spawn(&socket);
     mcp.tool(
         "load_toolset",
-        json!({"name": ["library", "pcb_components"]}),
+        json!({"name": ["library", "library_tables", "pcb_components"]}),
     );
     mcp.tool(
         "create_footprint",
