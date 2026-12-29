@@ -1054,6 +1054,9 @@ pub(crate) mod tests {
         assert!((attrs.stroke_width.unwrap().value_nm - 225_000).abs() <= 1);
         assert_eq!(attrs.angle.unwrap().value_degrees, 90.0);
         assert!(!attrs.mirrored);
+        // KiCad draws text that stands on the board itself at the angle it is
+        // given, upside down included; only footprint text is kept upright.
+        assert!(!attrs.keep_upright);
 
         let explicit =
             board_text_with_stroke_width("F.Fab", "${REFERENCE}", 0.0, 0.0, 0.8, 0.11, 0.0, false);
