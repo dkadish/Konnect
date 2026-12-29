@@ -26,9 +26,22 @@ jobs:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: taiki-e/install-action@83ac0ad63c0167e6f06796fab0fce28db1bf3db0 # v2.87.22
+        if: runner.os != 'Windows'
         with:
           tool: protoc@3.23.4
           fallback: none
+      - name: Install protoc (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP "protoc-23.4-win64.zip"
+          $directory = Join-Path $env:RUNNER_TEMP "protoc-23.4"
+          Invoke-WebRequest -Uri "https://github.com/protocolbuffers/protobuf/releases/download/v23.4/protoc-23.4-win64.zip" -OutFile $archive
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne "a309c39442fb75f0db343cb22c111a00f91cdf0767f332e170644b9378e2bcc6") {
+            throw "protoc archive checksum mismatch"
+          }
+          Expand-Archive -Path $archive -DestinationPath $directory -Force
+          Join-Path $directory "bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
       - uses: Swatinem/rust-cache@v2
       - name: Check
         run: cargo check --workspace --locked
